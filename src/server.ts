@@ -251,29 +251,67 @@ function timingSafeEquals(a: string, b: string): boolean {
 	return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function checkBasicAuth(req: http.IncomingMessage, res: http.ServerResponse): boolean {
+const SESSION_COOKIE_NAME = 'piupiu_session';
+const SESSION_MAX_AGE_SEC = 30 * 24 * 60 * 60;
+
+function parseCookies(header?: string): Record<string, string> {
+	const out: Record<string, string> = {};
+	if (!header) return out;
+	for (const part of header.split(';')) {
+		const idx = part.indexOf('=');
+		if (idx <= 0) continue;
+		const k = part.slice(0, idx).trim();
+		const v = part.slice(idx + 1).trim();
+		if (k) out[k] = decodeURIComponent(v);
+	}
+	return out;
+}
+
+function signSessionToken(issuedAtSec: number): string {
+	const payload = String(issuedAtSec);
+	const sig = crypto.createHmac('sha256', `piupiu-web-auth:${WEB_PASS}`).update(payload).digest('hex');
+	return `${payload}.${sig}`;
+}
+
+function verifySessionToken(token?: string): boolean {
+	if (!token || !WEB_PASS) return false;
+	const parts = token.split('.');
+	if (parts.length !== 2) return false;
+	const issuedAtSec = Number(parts[0]);
+	if (!Number.isFinite(issuedAtSec)) return false;
+	const ageSec = Math.floor(Date.now() / 1000) - issuedAtSec;
+	if (ageSec < -60 || ageSec > SESSION_MAX_AGE_SEC) return false;
+	const expected = signSessionToken(issuedAtSec);
+	return timingSafeEquals(token, expected);
+}
+
+function isWebAuthenticated(req: http.IncomingMessage): boolean {
 	if (!WEB_PASS) return true;
+	const cookies = parseCookies(req.headers.cookie);
+	if (verifySessionToken(cookies[SESSION_COOKIE_NAME])) return true;
 	const header = req.headers.authorization || '';
-	if (!header.startsWith('Basic ')) {
-		res.writeHead(401, {
-			'WWW-Authenticate': 'Basic realm="PIU~PIU Quest Web"',
-			'Content-Type': 'text/plain; charset=utf-8',
-		});
-		res.end('Authentication required');
-		return false;
+	if (header.startsWith('Basic ')) {
+		const decoded = Buffer.from(header.slice(6), 'base64').toString('utf8');
+		const sep = decoded.indexOf(':');
+		const pass = sep >= 0 ? decoded.slice(sep + 1) : decoded;
+		if (timingSafeEquals(pass, WEB_PASS)) return true;
 	}
-	const decoded = Buffer.from(header.slice(6), 'base64').toString('utf8');
-	const sep = decoded.indexOf(':');
-	const pass = sep >= 0 ? decoded.slice(sep + 1) : decoded;
-	if (!timingSafeEquals(pass, WEB_PASS)) {
-		res.writeHead(401, {
-			'WWW-Authenticate': 'Basic realm="PIU~PIU Quest Web"',
-			'Content-Type': 'text/plain; charset=utf-8',
-		});
-		res.end('Invalid credentials');
-		return false;
-	}
-	return true;
+	return false;
+}
+
+function setSessionCookie(res: http.ServerResponse, req: http.IncomingMessage, token: string | null) {
+	const isHttps =
+		String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https' ||
+		Boolean((req.socket as any)?.encrypted);
+	const parts = [
+		`${SESSION_COOKIE_NAME}=${token ? encodeURIComponent(token) : ''}`,
+		'HttpOnly',
+		'Path=/',
+		'SameSite=Lax',
+		`Max-Age=${token ? SESSION_MAX_AGE_SEC : 0}`,
+	];
+	if (isHttps) parts.push('Secure');
+	res.setHeader('Set-Cookie', parts.join('; '));
 }
 
 async function fetchAccountDetails(token: string) {
@@ -667,7 +705,58 @@ const server = http.createServer(async (req, res) => {
 		return;
 	}
 
-	if (!checkBasicAuth(req, res)) return;
+	if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
+		fs.readFile(PUBLIC_INDEX_PATH, (err, content) => {
+			if (err) {
+				res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+				res.end('UI not found');
+				return;
+			}
+			res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+			res.end(content);
+		});
+		return;
+	}
+
+	if (req.method === 'GET' && pathname === '/api/web-auth/status') {
+		sendJson(res, 200, {
+			authRequired: Boolean(WEB_PASS),
+			authenticated: isWebAuthenticated(req),
+		});
+		return;
+	}
+
+	if (req.method === 'POST' && pathname === '/api/web-auth/login') {
+		try {
+			const { password } = await readJsonBody(req);
+			if (!WEB_PASS) {
+				sendJson(res, 200, { success: true, authRequired: false });
+				return;
+			}
+			const passStr = String(password || '');
+			if (!timingSafeEquals(passStr, WEB_PASS)) {
+				sendJson(res, 401, { success: false, error: 'Mật khẩu truy cập không đúng' });
+				return;
+			}
+			const sessionToken = signSessionToken(Math.floor(Date.now() / 1000));
+			setSessionCookie(res, req, sessionToken);
+			sendJson(res, 200, { success: true });
+		} catch (err: any) {
+			sendJson(res, 400, { success: false, error: err?.message || 'Invalid login request' });
+		}
+		return;
+	}
+
+	if (req.method === 'POST' && pathname === '/api/web-auth/logout') {
+		setSessionCookie(res, req, null);
+		sendJson(res, 200, { success: true });
+		return;
+	}
+
+	if (!isWebAuthenticated(req)) {
+		sendJson(res, 401, { success: false, error: 'Chưa đăng nhập', authRequired: true });
+		return;
+	}
 
 	if (pathname === '/api/events') {
 		res.writeHead(200, {

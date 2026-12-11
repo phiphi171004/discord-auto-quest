@@ -752,11 +752,163 @@ tbody tr:last-child td { border-bottom: none; }
 .notify-info .notify-timer { background: var(--cyan); }
 
 .muted { color: var(--text-3); font-size: 12px; }
+
+/* LOADING SPINNER & SKELETON SHIMMER */
+.spinner {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border: 2px solid rgba(0, 229, 255, 0.22);
+  border-top-color: var(--cyan);
+  border-radius: 50%;
+  animation: spin 0.75s linear infinite;
+  vertical-align: middle;
+  flex-shrink: 0;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+.skeleton-line {
+  height: 12px;
+  border-radius: 6px;
+  background: linear-gradient(90deg, rgba(255,255,255,0.04) 25%, rgba(0,229,255,0.12) 50%, rgba(255,255,255,0.04) 75%);
+  background-size: 200% 100%;
+  animation: shimmer 1.35s ease-in-out infinite;
+}
+@keyframes shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+.loading-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 16px;
+  color: var(--cyan);
+  font-family: 'Share Tech Mono', monospace;
+  font-size: 12px;
+  letter-spacing: 0.4px;
+}
+.log-placeholder {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-3);
+  font-style: italic;
+}
+
+/* WEB ACCESS LOGIN SCREEN */
+body.auth-locked header,
+body.auth-locked main {
+  display: none !important;
+}
+#auth-screen {
+  position: fixed;
+  inset: 0;
+  z-index: 250;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: radial-gradient(circle at 50% 20%, rgba(0, 229, 255, 0.08), rgba(4, 7, 15, 0.96) 65%);
+  backdrop-filter: blur(18px);
+}
+body.auth-locked #auth-screen {
+  display: flex;
+}
+.auth-card {
+  width: min(410px, 100%);
+  background: linear-gradient(155deg, rgba(16, 26, 46, 0.96), rgba(9, 14, 26, 0.96));
+  border: 1px solid rgba(0, 229, 255, 0.3);
+  border-radius: 14px;
+  padding: 28px 26px 24px;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.72), 0 0 40px rgba(0, 229, 255, 0.08);
+  animation: fadeSlideUp 0.35s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.auth-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+.auth-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 11px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 20px;
+  background: linear-gradient(135deg, rgba(0, 229, 255, 0.16), rgba(139, 92, 246, 0.24));
+  border: 1px solid rgba(0, 229, 255, 0.4);
+  box-shadow: 0 0 18px rgba(0, 229, 255, 0.18);
+  flex-shrink: 0;
+}
+.auth-title {
+  font-family: 'Orbitron', sans-serif;
+  font-size: 16px;
+  font-weight: 800;
+  letter-spacing: 1.5px;
+  color: var(--text-1);
+}
+.auth-sub {
+  font-size: 12.5px;
+  color: var(--text-2);
+  margin-top: 2px;
+}
+.auth-pass-wrap {
+  position: relative;
+  margin-bottom: 12px;
+}
+.auth-pass-wrap input {
+  padding-right: 44px;
+  height: 42px;
+  font-size: 14px;
+}
+.auth-eye-btn {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  background: none;
+  border: none;
+  color: var(--text-3);
+  cursor: pointer;
+  padding: 4px 6px;
+  font-size: 13px;
+}
+.auth-eye-btn:hover { color: var(--cyan); }
+.auth-err {
+  min-height: 18px;
+  font-size: 12px;
+  color: #fda4af;
+  margin-bottom: 10px;
+  font-family: 'Share Tech Mono', monospace;
+}
 </style>
 </head>
 <body>
 <div class="ambient-orb orb-1"></div>
 <div class="ambient-orb orb-2"></div>
+
+<!-- WEB ACCESS LOGIN PAGE -->
+<div id="auth-screen">
+  <form class="auth-card" onsubmit="submitWebAuthLogin(event)">
+    <div class="auth-head">
+      <div class="auth-icon">🔐</div>
+      <div>
+        <div class="auth-title">PIU~PIU CLOUD</div>
+        <div class="auth-sub">Nhập mật khẩu quản trị để truy cập bảng điều khiển</div>
+      </div>
+    </div>
+    <div class="auth-pass-wrap">
+      <input id="web-auth-pass" type="password" autocomplete="current-password" placeholder="Mật khẩu truy cập..." required>
+      <button type="button" class="auth-eye-btn" onclick="toggleWebAuthPass()" title="Hiện / ẩn mật khẩu">👁</button>
+    </div>
+    <div class="auth-err" id="web-auth-err"></div>
+    <button type="submit" class="btn btn-cyan" id="btn-web-auth-submit" style="width:100%; height:40px; justify-content:center;">
+      Đăng nhập bảng điều khiển
+    </button>
+  </form>
+</div>
 
 <header>
   <div class="brand">
@@ -768,6 +920,7 @@ tbody tr:last-child td { border-bottom: none; }
     <div class="stat-chip">ACCOUNTS:<strong id="stat-accounts">0</strong></div>
     <div class="stat-chip">ORBS:<strong id="stat-orbs">0</strong></div>
     <div class="stat-chip">OUTBOUND IP:<strong id="stat-ip">chưa kiểm tra</strong></div>
+    <button class="btn btn-sm btn-red" id="btn-logout" style="display:none;" onclick="logoutWebAuth()">Đăng xuất</button>
   </div>
 </header>
 
@@ -815,7 +968,7 @@ tbody tr:last-child td { border-bottom: none; }
         <option value="parallel">Chế độ: Song song (Parallel)</option>
         <option value="sequential">Chế độ: Tuần tự (Sequential)</option>
       </select>
-      <button class="btn btn-cyan" onclick="reloadAllAccounts()">↻ Tải lại Quest</button>
+      <button class="btn btn-cyan" id="btn-reload-all" onclick="reloadAllAccounts()">↻ Tải lại Quest</button>
       <button class="btn btn-green" id="btn-run-all" onclick="runAll()">▶ Chạy tất cả</button>
       <button class="btn btn-red" onclick="stopAll()">■ Dừng</button>
       <button class="btn btn-violet" onclick="openModal('modal-login')">+ Đăng nhập TK/MK</button>
@@ -982,6 +1135,8 @@ document.addEventListener('keydown', (e) => {
 
 function appendLog(msg, type = 'info', ts = new Date().toLocaleTimeString()) {
   const box = document.getElementById('log-box');
+  const ph = box.querySelector('.log-placeholder');
+  if (ph) ph.remove();
   const div = document.createElement('div');
   div.className = `log-${type}`;
   div.textContent = `[${ts}] ${msg}`;
@@ -1045,12 +1200,86 @@ function updateProxyBadge(proxy) {
   }
 }
 
+let webAuthRequired = false;
+let isBootstrapping = true;
+let sseConnection = null;
+
+function showAuthScreen(errMsg = '') {
+  document.body.classList.add('auth-locked');
+  const errEl = document.getElementById('web-auth-err');
+  if (errEl) errEl.textContent = errMsg;
+  const input = document.getElementById('web-auth-pass');
+  if (input) setTimeout(() => input.focus(), 60);
+}
+
+function hideAuthScreen() {
+  document.body.classList.remove('auth-locked');
+  const errEl = document.getElementById('web-auth-err');
+  if (errEl) errEl.textContent = '';
+}
+
+function toggleWebAuthPass() {
+  const input = document.getElementById('web-auth-pass');
+  if (!input) return;
+  input.type = input.type === 'password' ? 'text' : 'password';
+}
+
+async function submitWebAuthLogin(e) {
+  e.preventDefault();
+  const input = document.getElementById('web-auth-pass');
+  const errEl = document.getElementById('web-auth-err');
+  const btn = document.getElementById('btn-web-auth-submit');
+  const password = input?.value || '';
+  if (!password) return;
+  errEl.textContent = '';
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> Đang xác thực...';
+  try {
+    const res = await fetch('/api/web-auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) {
+      errEl.textContent = data.error || 'Mật khẩu không đúng';
+      input.select();
+      return;
+    }
+    input.value = '';
+    hideAuthScreen();
+    const logoutBtn = document.getElementById('btn-logout');
+    if (logoutBtn) logoutBtn.style.display = 'inline-flex';
+    await bootstrapDashboard();
+  } catch (err) {
+    errEl.textContent = err?.message || 'Không thể kết nối server';
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Đăng nhập bảng điều khiển';
+  }
+}
+
+async function logoutWebAuth() {
+  try {
+    await fetch('/api/web-auth/logout', { method: 'POST' });
+  } catch {}
+  if (sseConnection) {
+    try { sseConnection.close(); } catch {}
+    sseConnection = null;
+  }
+  showAuthScreen('');
+}
+
 async function api(url, opts = {}) {
   const res = await fetch(url, {
     headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
     ...opts,
   });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && data.authRequired) {
+    showAuthScreen('Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại');
+    throw new Error(data.error || 'Chưa đăng nhập');
+  }
   if (!res.ok && data.error) throw new Error(data.error);
   return data;
 }
@@ -1087,7 +1316,8 @@ function applyLiveSnapshot(snap, hydrateLogs = false) {
   }
   if (hydrateLogs && Array.isArray(snap.recentLogs) && snap.recentLogs.length > 0) {
     const logBox = document.getElementById('log-box');
-    if (logBox && logBox.childElementCount === 0) {
+    if (logBox && (logBox.childElementCount === 0 || logBox.querySelector('.log-placeholder'))) {
+      logBox.innerHTML = '';
       for (const entry of snap.recentLogs) {
         appendLog(entry.message, entry.type, entry.timestamp);
       }
@@ -1099,7 +1329,33 @@ function applyLiveSnapshot(snap, hydrateLogs = false) {
 
 async function init() {
   try {
+    const authRes = await fetch('/api/web-auth/status');
+    const auth = await authRes.json().catch(() => ({ authRequired: false, authenticated: true }));
+    webAuthRequired = Boolean(auth.authRequired);
+    const logoutBtn = document.getElementById('btn-logout');
+    if (logoutBtn) logoutBtn.style.display = webAuthRequired ? 'inline-flex' : 'none';
+    if (webAuthRequired && !auth.authenticated) {
+      showAuthScreen('');
+      return;
+    }
+    hideAuthScreen();
+    await bootstrapDashboard();
+  } catch (err) {
+    appendLog('Init error: ' + err.message, 'error');
+    notify(err.message, 'error', 'Lỗi khởi tạo');
+  }
+}
+
+async function bootstrapDashboard() {
+  isBootstrapping = true;
+  renderAccounts();
+  const logBox = document.getElementById('log-box');
+  if (logBox && logBox.childElementCount === 0) {
+    logBox.innerHTML = '<div class="log-placeholder"><span class="spinner"></span> Đang tải nhật ký &amp; kết nối SSE realtime...</div>';
+  }
+  try {
     const cfg = await api('/api/config');
+    isBootstrapping = false;
     globalRunning = Boolean(cfg.isRunning);
     if (cfg.liveState) applyLiveSnapshot(cfg.liveState, true);
     syncRunControls();
@@ -1107,12 +1363,12 @@ async function init() {
     accounts = cfg.accounts || [];
     updateProxyBadge(cfg.proxy);
     updateNonecapBadge(cfg.nonecap || {});
-    renderAccounts();
     connectSSE();
-    await reloadAllAccounts();
-    if (lastLiveSnapshot) applyLiveSnapshot(lastLiveSnapshot, false);
     testProxyIp(true);
+    await reloadAllAccounts();
   } catch (err) {
+    isBootstrapping = false;
+    renderAccounts();
     appendLog('Init error: ' + err.message, 'error');
     notify(err.message, 'error', 'Lỗi khởi tạo');
     connectSSE();
@@ -1120,9 +1376,19 @@ async function init() {
 }
 
 function connectSSE() {
+  if (sseConnection) {
+    try { sseConnection.close(); } catch {}
+  }
   const es = new EventSource('/api/events');
+  sseConnection = es;
   es.addEventListener('live-snapshot', (e) => {
-    applyLiveSnapshot(JSON.parse(e.data), true);
+    const snap = JSON.parse(e.data);
+    applyLiveSnapshot(snap, true);
+    const logBox = document.getElementById('log-box');
+    const ph = logBox?.querySelector('.log-placeholder');
+    if (ph && (!snap.recentLogs || snap.recentLogs.length === 0)) {
+      ph.innerHTML = 'Đã kết nối Live Console — sẵn sàng nhận log realtime.';
+    }
   });
   es.addEventListener('log', (e) => {
     const d = JSON.parse(e.data);
@@ -1441,20 +1707,46 @@ async function deleteNonecapKey(index) {
 }
 
 async function reloadAllAccounts() {
-  updateHeaderTotals();
+  const reloadBtn = document.getElementById('btn-reload-all');
+  if (reloadBtn) {
+    reloadBtn.disabled = true;
+    reloadBtn.innerHTML = '<span class="spinner"></span> Đang tải...';
+  }
   for (const acc of accounts) {
-    try {
-      const res = await api('/api/account-info', { method: 'POST', body: JSON.stringify({ token: acc.token }) });
-      if (res.success) accountDetails[acc.token] = res.data;
-    } catch (err) {
-      accountDetails[acc.token] = { error: err.message, quests: [], claimableQuests: [], balance: 0 };
-    }
+    const prev = accountDetails[acc.token];
+    accountDetails[acc.token] = {
+      ...(prev || { quests: [], claimableQuests: [], balance: 0 }),
+      loading: true,
+      error: null,
+    };
   }
   updateHeaderTotals();
-  if (lastLiveSnapshot) {
-    applyLiveSnapshot(lastLiveSnapshot, false);
-  } else {
-    renderAccounts();
+  renderAccounts();
+
+  await Promise.allSettled(
+    accounts.map(async (acc) => {
+      try {
+        const res = await api('/api/account-info', { method: 'POST', body: JSON.stringify({ token: acc.token }) });
+        if (res.success) {
+          accountDetails[acc.token] = { ...res.data, loading: false };
+        } else {
+          accountDetails[acc.token] = { error: 'Không tải được dữ liệu tài khoản', quests: [], claimableQuests: [], balance: 0, loading: false };
+        }
+      } catch (err) {
+        accountDetails[acc.token] = { error: err.message, quests: [], claimableQuests: [], balance: 0, loading: false };
+      }
+      updateHeaderTotals();
+      if (lastLiveSnapshot) {
+        applyLiveSnapshot(lastLiveSnapshot, false);
+      } else {
+        renderAccounts();
+      }
+    })
+  );
+
+  if (reloadBtn) {
+    reloadBtn.disabled = false;
+    reloadBtn.textContent = '↻ Tải lại Quest';
   }
 }
 
@@ -1472,18 +1764,38 @@ function renderStateBadge(q) {
 
 function renderAccounts() {
   const root = document.getElementById('accounts-container');
+  if (isBootstrapping) {
+    root.innerHTML = `<div class="account-box">
+      <div class="loading-banner"><span class="spinner"></span> Đang tải danh sách tài khoản &amp; đồng bộ trạng thái từ server...</div>
+      <div style="padding:0 18px 18px; display:flex; flex-direction:column; gap:10px;">
+        <div class="skeleton-line" style="width:42%;"></div>
+        <div class="skeleton-line" style="width:88%;"></div>
+        <div class="skeleton-line" style="width:74%;"></div>
+      </div>
+    </div>`;
+    return;
+  }
   if (!accounts.length) {
     root.innerHTML = '<div class="card muted">Chưa có tài khoản nào trong Supabase. Nhấn "+ Thêm Token" hoặc "+ Đăng nhập TK/MK" để bắt đầu.</div>';
     return;
   }
   root.innerHTML = accounts.map((acc) => {
     const d = accountDetails[acc.token];
+    const isLoadingAcc = Boolean(d?.loading);
     const allQuests = [...(d?.claimableQuests || []), ...(d?.quests || [])];
     const title = d?.user ? `${d.user.global_name || d.user.username} (@${d.user.username})` : acc.label;
     const isAccRunning =
       runningAccountTokens.has(acc.token) ||
       allQuests.some((q) => q.uiState === 'working' || q.uiState === 'claiming');
-    const rows = allQuests.length
+    const rows = isLoadingAcc && allQuests.length === 0
+      ? `<tr><td colspan="6">
+          <div class="loading-banner" style="padding:6px 0;"><span class="spinner"></span> Đang tải nhiệm vụ &amp; số dư Orbs từ Discord...</div>
+          <div style="display:flex; flex-direction:column; gap:8px; margin-top:4px;">
+            <div class="skeleton-line" style="width:72%;"></div>
+            <div class="skeleton-line" style="width:56%;"></div>
+          </div>
+        </td></tr>`
+      : allQuests.length
       ? allQuests.map((q) => {
           const pct = q.target > 0 ? Math.min(100, Math.round((q.progress / q.target) * 100)) : 0;
           const isDone = q.isCompleted || (q.target > 0 && pct >= 100);
@@ -1556,7 +1868,7 @@ function renderAccounts() {
             </div>
             <div class="account-chips">
               <span class="id-chip" title="Nhấn để copy ID" onclick="copyAccountId('${escapeHtml(userId)}')">ID ${escapeHtml(userId)}</span>
-              <span class="quest-count-chip">${allQuests.length} nhiệm vụ</span>
+              <span class="quest-count-chip">${isLoadingAcc ? '<span class="spinner" style="width:10px;height:10px;border-width:1.5px;"></span> Đang tải...' : `${allQuests.length} nhiệm vụ`}</span>
             </div>
           </div>
         </div>
