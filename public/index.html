@@ -295,7 +295,6 @@ input::placeholder, textarea::placeholder { color: var(--text-3); }
   margin-bottom: 14px;
   overflow: hidden;
   transition: border-color 0.25s, box-shadow 0.25s;
-  animation: fadeSlideUp 0.35s cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 .account-box:hover {
   border-color: rgba(0, 229, 255, 0.34);
@@ -1476,9 +1475,30 @@ function updateQuestRow(token, questId, patch) {
   const list = [...(detail.quests || []), ...(detail.claimableQuests || [])];
   const q = list.find((item) => item.id === questId);
   if (!q) return;
+  const wasDone = Boolean(q.isCompleted || (q.target > 0 && q.progress >= q.target));
   if (typeof patch.progress === 'number') q.progress = patch.progress;
   if (typeof patch.target === 'number') q.target = patch.target;
   if (q.target > 0 && q.progress >= q.target) q.isCompleted = true;
+  const nowDone = Boolean(q.isCompleted || (q.target > 0 && q.progress >= q.target));
+
+  if (!patch.state && wasDone === nowDone) {
+    const accIdx = accounts.findIndex((a) => a.token === token);
+    const rowEl = accIdx >= 0
+      ? document.querySelector(`tr[data-acc-idx="${accIdx}"][data-quest-id="${CSS.escape(questId)}"]`)
+      : null;
+    if (rowEl) {
+      const pct = q.target > 0 ? Math.min(100, Math.round((q.progress / q.target) * 100)) : 0;
+      const textEl = rowEl.querySelector('.q-prog-text');
+      const fillEl = rowEl.querySelector('.progress-fill');
+      if (textEl) textEl.textContent = `${q.progress} / ${q.target} (${pct}%)`;
+      if (fillEl) {
+        fillEl.style.width = `${pct}%`;
+        if (nowDone) fillEl.classList.add('done');
+      }
+      return;
+    }
+  }
+
   if (patch.state) {
     q.uiState = patch.state;
     if (patch.state === 'working' || patch.state === 'claiming') {
@@ -1779,7 +1799,7 @@ function renderAccounts() {
     root.innerHTML = '<div class="card muted">Chưa có tài khoản nào trong Supabase. Nhấn "+ Thêm Token" hoặc "+ Đăng nhập TK/MK" để bắt đầu.</div>';
     return;
   }
-  root.innerHTML = accounts.map((acc) => {
+  root.innerHTML = accounts.map((acc, accIdx) => {
     const d = accountDetails[acc.token];
     const isLoadingAcc = Boolean(d?.loading);
     const allQuests = [...(d?.claimableQuests || []), ...(d?.quests || [])];
@@ -1818,12 +1838,12 @@ function renderAccounts() {
               : '';
             actionsHtml = `${runBtn}${claimBtn}`;
           }
-          return `<tr>
+          return `<tr data-acc-idx="${accIdx}" data-quest-id="${escapeHtml(q.id)}">
             <td>${escapeHtml(q.name)}</td>
             <td><span class="badge">${escapeHtml(q.taskType || '-')}</span></td>
             <td>${escapeHtml(q.reward || '-')}</td>
             <td class="progress-wrap">
-              <div style="font-family:'Share Tech Mono',monospace;font-size:11px;">${q.progress} / ${q.target} (${pct}%)</div>
+              <div class="q-prog-text" style="font-family:'Share Tech Mono',monospace;font-size:11px;">${q.progress} / ${q.target} (${pct}%)</div>
               <div class="progress-bar"><div class="progress-fill ${isDone ? 'done' : ''}" style="width:${pct}%"></div></div>
             </td>
             <td>${renderStateBadge(q)}</td>
