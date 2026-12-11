@@ -662,6 +662,29 @@ let accounts = [];
 let accountDetails = {};
 let mfaPending = null;
 let confirmResolver = null;
+let globalRunning = false;
+const runningAccountTokens = new Set();
+
+function syncRunControls() {
+  document.getElementById('live-text').textContent = globalRunning ? 'RUNNING' : 'ONLINE';
+  const btnRunAll = document.getElementById('btn-run-all');
+  if (btnRunAll) {
+    btnRunAll.disabled = globalRunning;
+    btnRunAll.textContent = globalRunning ? '● Đang chạy...' : '▶ Chạy tất cả';
+  }
+}
+
+function clearRunningQuestStates() {
+  runningAccountTokens.clear();
+  for (const detail of Object.values(accountDetails)) {
+    const list = [...(detail?.quests || []), ...(detail?.claimableQuests || [])];
+    for (const q of list) {
+      if (q.uiState === 'working' || q.uiState === 'claiming') {
+        delete q.uiState;
+      }
+    }
+  }
+}
 
 function notify(msg, type = 'info', title = null, duration = 4200) {
   const stack = document.getElementById('notify-stack');
@@ -802,6 +825,8 @@ async function api(url, opts = {}) {
 async function init() {
   try {
     const cfg = await api('/api/config');
+    globalRunning = Boolean(cfg.isRunning);
+    syncRunControls();
     document.getElementById('stat-db').textContent = cfg.dbConfigured ? 'SUPABASE OK' : 'NO DB';
     accounts = cfg.accounts || [];
     updateProxyBadge(cfg.proxy);
@@ -831,7 +856,25 @@ function connectSSE() {
   });
   es.addEventListener('status', (e) => {
     const d = JSON.parse(e.data);
-    document.getElementById('live-text').textContent = d.isRunning ? 'RUNNING' : 'ONLINE';
+    globalRunning = Boolean(d.isRunning);
+    if (!globalRunning) clearRunningQuestStates();
+    syncRunControls();
+    renderAccounts();
+  });
+  es.addEventListener('quests-start', (e) => {
+    const d = JSON.parse(e.data);
+    if (d.token) runningAccountTokens.add(d.token);
+    globalRunning = true;
+    syncRunControls();
+    if (d.token && Array.isArray(d.quests) && accountDetails[d.token]) {
+      const detail = accountDetails[d.token];
+      const list = [...(detail.quests || []), ...(detail.claimableQuests || [])];
+      for (const lq of d.quests) {
+        const q = list.find((item) => item.id === lq.id);
+        if (q && lq.state) q.uiState = lq.state;
+      }
+    }
+    renderAccounts();
   });
   es.addEventListener('quest-progress', (e) => {
     const d = JSON.parse(e.data);
@@ -859,7 +902,20 @@ function updateQuestRow(token, questId, patch) {
   if (!q) return;
   if (typeof patch.progress === 'number') q.progress = patch.progress;
   if (typeof patch.target === 'number') q.target = patch.target;
-  if (patch.state) q.uiState = patch.state;
+  if (q.target > 0 && q.progress >= q.target) q.isCompleted = true;
+  if (patch.state) {
+    q.uiState = patch.state;
+    if (patch.state === 'working' || patch.state === 'claiming') {
+      runningAccountTokens.add(token);
+    } else if (patch.state === 'claimed') {
+      q.isClaimed = true;
+      q.isCompleted = true;
+    }
+  }
+  const hasActive = list.some((item) => item.uiState === 'working' || item.uiState === 'claiming');
+  if (!hasActive && !globalRunning) {
+    runningAccountTokens.delete(token);
+  }
   renderAccounts();
 }
 
@@ -1058,10 +1114,32 @@ function renderAccounts() {
     const d = accountDetails[acc.token];
     const allQuests = [...(d?.claimableQuests || []), ...(d?.quests || [])];
     const title = d?.user ? `${d.user.global_name || d.user.username} (@${d.user.username})` : acc.label;
+    const isAccRunning =
+      runningAccountTokens.has(acc.token) ||
+      allQuests.some((q) => q.uiState === 'working' || q.uiState === 'claiming');
     const rows = allQuests.length
       ? allQuests.map((q) => {
           const pct = q.target > 0 ? Math.min(100, Math.round((q.progress / q.target) * 100)) : 0;
-          const isDone = q.isCompleted || pct >= 100;
+          const isDone = q.isCompleted || (q.target > 0 && pct >= 100);
+          const isClaimed = q.isClaimed || q.uiState === 'claimed';
+          const isWorking = q.uiState === 'working';
+          const isClaiming = q.uiState === 'claiming';
+          let actionsHtml = '';
+          if (isWorking) {
+            actionsHtml = '<span class="muted" style="font-size:11px;">Đang chạy...</span>';
+          } else if (isClaiming) {
+            actionsHtml = '<span class="muted" style="font-size:11px;">Đang claim...</span>';
+          } else if (isClaimed) {
+            actionsHtml = '<span class="muted" style="font-size:11px;">Hoàn tất</span>';
+          } else {
+            const runBtn = !isDone
+              ? `<button class="btn btn-sm btn-green" ${isAccRunning ? 'disabled' : ''} onclick="runSingle('${encodeURIComponent(acc.token)}','${q.id}')">▶ Chạy</button>`
+              : '';
+            const claimBtn = isDone && !isClaimed
+              ? `<button class="btn btn-sm btn-violet" onclick="claimQuest('${encodeURIComponent(acc.token)}','${q.id}')">★ Claim</button>`
+              : '';
+            actionsHtml = `${runBtn}${claimBtn}`;
+          }
           return `<tr>
             <td>${escapeHtml(q.name)}</td>
             <td><span class="badge">${escapeHtml(q.taskType || '-')}</span></td>
@@ -1073,13 +1151,16 @@ function renderAccounts() {
             <td>${renderStateBadge(q)}</td>
             <td>
               <div class="row" style="gap:6px;">
-                ${!isDone ? `<button class="btn btn-sm btn-green" onclick="runSingle('${encodeURIComponent(acc.token)}','${q.id}')">▶ Chạy</button>` : ''}
-                ${!q.isClaimed ? `<button class="btn btn-sm btn-violet" onclick="claimQuest('${encodeURIComponent(acc.token)}','${q.id}')">★ Claim</button>` : ''}
+                ${actionsHtml}
               </div>
             </td>
           </tr>`;
         }).join('')
       : `<tr><td colspan="6" class="muted">${d?.error ? 'Lỗi tải tài khoản: ' + escapeHtml(d.error) : 'Không có nhiệm vụ đang chờ.'}</td></tr>`;
+
+    const accActionBtn = isAccRunning
+      ? `<button class="btn btn-sm btn-cyan" disabled>● Đang chạy...</button>`
+      : `<button class="btn btn-sm btn-green" ${globalRunning ? 'disabled' : ''} onclick="runForAccount('${encodeURIComponent(acc.token)}')">▶ Chạy acc này</button>`;
 
     return `<div class="account-box">
       <div class="account-header">
@@ -1088,8 +1169,8 @@ function renderAccounts() {
           <div class="account-meta">ID: ${escapeHtml(d?.user?.id || 'N/A')} · Orbs: ${(d?.balance || 0).toLocaleString()}</div>
         </div>
         <div class="row">
-          <button class="btn btn-sm btn-green" onclick="runForAccount('${encodeURIComponent(acc.token)}')">▶ Chạy acc này</button>
-          <button class="btn btn-sm btn-red" onclick="deleteAccount('${encodeURIComponent(acc.token)}')">Xóa</button>
+          ${accActionBtn}
+          <button class="btn btn-sm btn-red" ${isAccRunning ? 'disabled' : ''} onclick="deleteAccount('${encodeURIComponent(acc.token)}')">Xóa</button>
         </div>
       </div>
       <div class="table-scroll">
@@ -1201,7 +1282,9 @@ async function runAll() {
   try {
     const mode = document.getElementById('run-mode').value;
     await api('/api/run', { method: 'POST', body: JSON.stringify({ mode }) });
-    document.getElementById('live-text').textContent = 'RUNNING';
+    globalRunning = true;
+    syncRunControls();
+    renderAccounts();
     notify('Đã bắt đầu chạy tất cả tài khoản', 'success');
   } catch (err) {
     notify(err.message, 'error');
@@ -1211,8 +1294,12 @@ async function runAll() {
 async function runForAccount(encodedToken) {
   try {
     const mode = document.getElementById('run-mode').value;
-    await api('/api/run', { method: 'POST', body: JSON.stringify({ mode, targetToken: decodeURIComponent(encodedToken) }) });
-    document.getElementById('live-text').textContent = 'RUNNING';
+    const token = decodeURIComponent(encodedToken);
+    await api('/api/run', { method: 'POST', body: JSON.stringify({ mode, targetToken: token }) });
+    globalRunning = true;
+    runningAccountTokens.add(token);
+    syncRunControls();
+    renderAccounts();
     notify('Đã bắt đầu chạy nhiệm vụ cho tài khoản', 'success');
   } catch (err) {
     notify(err.message, 'error');
@@ -1221,7 +1308,9 @@ async function runForAccount(encodedToken) {
 
 async function runSingle(encodedToken, questId) {
   try {
-    await api('/api/run', { method: 'POST', body: JSON.stringify({ targetToken: decodeURIComponent(encodedToken), targetQuestId: questId }) });
+    const token = decodeURIComponent(encodedToken);
+    await api('/api/run', { method: 'POST', body: JSON.stringify({ targetToken: token, targetQuestId: questId }) });
+    updateQuestRow(token, questId, { state: 'working' });
     notify('Đã khởi chạy quest lẻ', 'info');
   } catch (err) {
     notify(err.message, 'error');
@@ -1249,7 +1338,10 @@ async function claimQuest(encodedToken, questId) {
 async function stopAll() {
   try {
     await api('/api/stop', { method: 'POST' });
-    document.getElementById('live-text').textContent = 'ONLINE';
+    globalRunning = false;
+    clearRunningQuestStates();
+    syncRunControls();
+    renderAccounts();
     notify('Đã gửi lệnh dừng toàn bộ tiến trình', 'warn');
   } catch (err) {
     notify(err.message, 'error');
