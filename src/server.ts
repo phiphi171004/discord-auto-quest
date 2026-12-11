@@ -295,6 +295,16 @@ async function verifyAndAddTokens(tokens: string[], label?: string, verify: bool
 	return { accounts, results };
 }
 
+async function emitLiveBalance(bot: HieuTool, token: string): Promise<number | null> {
+	try {
+		const bal = await bot.getBalance();
+		sendSSE('orb-update', { balance: bal.balance, token });
+		return bal.balance;
+	} catch {
+		return null;
+	}
+}
+
 function reportClaimOutcome(q: Quest, token: string, outcome: ClaimRewardOutcome | null, index?: number) {
 	if (!outcome) {
 		broadcastLog(`✔ Completed: ${q.name}`, 'info');
@@ -346,6 +356,7 @@ async function runFarmingForToken(token: string, mode: 'sequential' | 'parallel'
 					sendSSE('quest-state', { questId: cq.id, state: 'claiming', token });
 					const outcome = await store.grabReward(cq.id);
 					reportClaimOutcome(cq, token, outcome);
+					if (outcome.ok) await emitLiveBalance(bot, token);
 				}
 			}
 		}
@@ -405,6 +416,7 @@ async function runFarmingForToken(token: string, mode: 'sequential' | 'parallel'
 				}
 			);
 			reportClaimOutcome(q, token, claimOutcome, i);
+			if (claimOutcome?.ok) await emitLiveBalance(bot, token);
 		};
 
 		if (mode === 'sequential') {
@@ -831,12 +843,14 @@ const server = http.createServer(async (req, res) => {
 		if (req.method === 'POST' && pathname === '/api/claim-quest') {
 			const { token, questId } = await readJsonBody(req);
 			if (!token || !questId) throw new Error('token and questId are required');
-			const bot = new HieuTool(String(token));
+			const tokenStr = String(token);
+			const bot = new HieuTool(tokenStr);
 			const store = await bot.loadQuests();
 			const quest = store.find(String(questId));
 			if (!quest) throw new Error(`Quest ${questId} not found`);
 			const outcome = await store.grabReward(String(questId));
-			sendJson(res, 200, { success: outcome.ok, outcome });
+			const balance = outcome.ok ? await emitLiveBalance(bot, tokenStr) : null;
+			sendJson(res, 200, { success: outcome.ok, outcome, balance });
 			return;
 		}
 
