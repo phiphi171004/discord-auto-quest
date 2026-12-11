@@ -2,10 +2,11 @@ import dns from 'node:dns';
 dns.setDefaultResultOrder('ipv4first');
 import { randomUUID } from 'node:crypto';
 import { Client, APIGatewayBotInfo } from '@discordjs/core';
-import { RequestInit, Agent, ProxyAgent, Dispatcher, fetch as undiciFetch } from 'undici';
-import { REST, DefaultRestOptions, ResponseLike } from '@discordjs/rest';
+import type { RequestInit } from 'undici';
+import { REST, ResponseLike } from '@discordjs/rest';
 import { WebSocketManager, WebSocketShard } from '@discordjs/ws';
 import { GatewaySendPayload, GatewayOpcodes } from 'discord-api-types/v10';
+import { Impit } from 'impit';
 import {
 	NoneCap,
 	SolveFailedError,
@@ -15,12 +16,16 @@ import {
 	PermissionError,
 } from 'nonecap';
 
-const customUndiciAgent = new Agent({
-	connect: {
-		timeout: 15_000,
-		lookup: (hostname, options, cb) => dns.lookup(hostname, { ...options, family: 4 }, cb),
-	},
-});
+// Discord đối chiếu TLS/HTTP2 fingerprint của request claim với client thật. undici
+// không giống Chromium nên token captcha bị từ chối (10008). Impit giả lập Chrome.
+function createHttpClient(proxyUrl: string | null): Impit {
+	return new Impit({
+		browser: 'chrome',
+		proxyUrl: proxyUrl ?? undefined,
+		timeout: 30_000,
+		followRedirects: false,
+	});
+}
 
 export function normalizeProxyUrl(raw?: string | null): string | undefined {
 	const trimmed = (raw || '').trim();
@@ -60,25 +65,18 @@ function isLocalProxy(proxyUrl: string): boolean {
 
 let activeProxyUrl: string | null =
 	normalizeProxyUrl(process.env.PROXY || process.env.HTTP_PROXY || process.env.HTTPS_PROXY) ?? null;
-let cachedProxyUrl: string | null = null;
-let cachedProxyAgent: ProxyAgent | null = null;
+let cachedHttpClient: Impit | null = null;
+let cachedHttpProxy: string | null = null;
 
 export function getProxy(): string | null {
 	return activeProxyUrl;
 }
 
-export function getActiveDispatcher(): Dispatcher {
-	if (!activeProxyUrl) return customUndiciAgent;
-	if (cachedProxyAgent && cachedProxyUrl === activeProxyUrl) {
-		return cachedProxyAgent;
-	}
-	cachedProxyAgent = new ProxyAgent({
-		uri: activeProxyUrl,
-		requestTls: { timeout: 15_000 },
-		proxyTls: { timeout: 15_000 },
-	});
-	cachedProxyUrl = activeProxyUrl;
-	return cachedProxyAgent;
+function getHttpClient(proxyUrl: string | null): Impit {
+	if (cachedHttpClient && cachedHttpProxy === proxyUrl) return cachedHttpClient;
+	cachedHttpClient = createHttpClient(proxyUrl);
+	cachedHttpProxy = proxyUrl;
+	return cachedHttpClient;
 }
 
 export type Snowflake = string;
@@ -308,6 +306,9 @@ const CLIENT_PROPS = {
 const INSTALLATION_ID = randomUUID();
 const cookieJar = new Map<string, string>();
 let clientFingerprint: string | null = null;
+// Client thật lấy installation id từ /experiments (trường `installation`) và gửi lại
+// trong header X-Installation-ID. UUID tạm chỉ dùng trước khi có giá trị thật.
+let clientInstallationId: string | null = null;
 let sessionInitPromise: Promise<void> | null = null;
 
 function updateCookiesFromResponse(res: ResponseLike) {
@@ -341,9 +342,10 @@ export function setProxy(proxyUrl?: string | null): string | null {
 	const normalized = normalizeProxyUrl(proxyUrl) ?? null;
 	if (normalized !== activeProxyUrl) {
 		activeProxyUrl = normalized;
-		cachedProxyAgent = null;
-		cachedProxyUrl = null;
+		cachedHttpClient = null;
+		cachedHttpProxy = null;
 		clientFingerprint = null;
+		clientInstallationId = null;
 		cookieJar.clear();
 	}
 	return activeProxyUrl;
@@ -354,15 +356,16 @@ export async function fetchWithProxyTransport(
 	init: RequestInit = {},
 	proxyUrl: string | null = activeProxyUrl
 ): Promise<ResponseLike> {
-	const dispatcher = proxyUrl ? getActiveDispatcher() : customUndiciAgent;
-	return undiciFetch(url, {
-		...init,
-		dispatcher,
-	} as any) as unknown as ResponseLike;
+	const client = getHttpClient(proxyUrl);
+	// Impit không dùng dispatcher của undici.
+	const { dispatcher: _dispatcher, ...rest } = init as Record<string, unknown>;
+	return (await client.fetch(url, rest as any)) as unknown as ResponseLike;
 }
 
 export async function ensureClientSession(): Promise<void> {
-	if (clientFingerprint && cookieJar.size > 0) return;
+	// fingerprint + installation là danh tính client; cookie chỉ là phần thêm.
+	// Không refetch chỉ vì thiếu cookie, tránh đổi installation giữa các request.
+	if (clientFingerprint && clientInstallationId) return;
 	if (sessionInitPromise) return sessionInitPromise;
 
 	sessionInitPromise = (async () => {
@@ -383,9 +386,13 @@ export async function ensureClientSession(): Promise<void> {
 			);
 			updateCookiesFromResponse(res);
 			if ((res as any).ok) {
-				const data = (await res.json()) as { fingerprint?: string };
+				const data = (await res.json()) as { fingerprint?: string; installation?: string };
 				if (data?.fingerprint) clientFingerprint = data.fingerprint;
+				if (data?.installation) clientInstallationId = data.installation;
 			}
+			console.log(
+				`[Session] /experiments ok=${(res as any).ok} fingerprint=${clientFingerprint ? 'yes' : 'no'} installation=${clientInstallationId ? 'yes' : 'no'} cookies=${Array.from(cookieJar.keys()).join(',') || 'none'}`
+			);
 		} catch (err: any) {
 			console.warn('[Session] Không lấy được /experiments:', err?.message ?? err);
 		} finally {
@@ -431,7 +438,7 @@ export function buildClientHeaders(
 		'X-Debug-Options': 'bugReporterEnabled',
 		'X-Discord-Locale': 'en-US',
 		'X-Discord-Timezone': 'Asia/Saigon',
-		'X-Installation-ID': INSTALLATION_ID,
+		'X-Installation-ID': clientInstallationId ?? INSTALLATION_ID,
 		'X-Super-Properties': Buffer.from(JSON.stringify(CLIENT_PROPS)).toString('base64'),
 	};
 	if (clientFingerprint) {
@@ -567,8 +574,6 @@ export class Quest {
 
 // Bản web cloud: định tuyến TOÀN BỘ request Discord qua proxy đang kích hoạt
 async function patchedFetch(url: string, init: RequestInit): Promise<ResponseLike> {
-	(init as any).dispatcher = activeProxyUrl ? getActiveDispatcher() : customUndiciAgent;
-
 	if (init.headers) {
 		const h = new Headers(init.headers as any);
 		if (h.has('Authorization')) h.set('Authorization', h.get('Authorization')!.replace('Bot ', ''));
@@ -598,7 +603,7 @@ async function patchedFetch(url: string, init: RequestInit): Promise<ResponseLik
 		h.set('x-debug-options', 'bugReporterEnabled');
 		h.set('x-discord-locale', 'en-US');
 		h.set('x-discord-timezone', 'Asia/Saigon');
-		h.set('x-installation-id', INSTALLATION_ID);
+		h.set('x-installation-id', clientInstallationId ?? INSTALLATION_ID);
 		if (clientFingerprint && !h.has('x-fingerprint')) {
 			h.set('x-fingerprint', clientFingerprint);
 		}
@@ -609,7 +614,7 @@ async function patchedFetch(url: string, init: RequestInit): Promise<ResponseLik
 		init.headers = h;
 	}
 
-	const res = await DefaultRestOptions.makeRequest(url, init);
+	const res = await fetchWithProxyTransport(url, init, activeProxyUrl);
 	updateCookiesFromResponse(res);
 	return res;
 }
@@ -1169,6 +1174,9 @@ export class HieuTool extends Client {
 	}
 
 	async loadQuests(): Promise<QuestStore> {
+		// Lấy session (fingerprint/installation/cookies) trước khi đọc quest để
+		// traffic_metadata_sealed và claim-reward cùng một danh tính client.
+		await ensureClientSession();
 		const res = (await this.rest.get('/quests/@me')) as any;
 		const rawList = Array.isArray(res) ? res : Array.isArray(res?.quests) ? res.quests : [];
 		this.quests = new QuestStore(
@@ -1252,6 +1260,12 @@ export class HieuTool extends Client {
 	): Promise<ClaimRewardOutcome> {
 		const payload = buildClaimRewardPayload(quest, location);
 		const headers = buildClientHeaders(this.rawToken, USER_AGENT, captcha);
+		const sealed = payload.traffic_metadata_sealed;
+		const cookieHeader = buildCookieHeader();
+		engineLog(
+			`[Claim] [${quest?.name || questId}] attempt traffic=${sealed ? sealed.length : 0} fingerprint=${headers['X-Fingerprint'] ? 'yes' : 'no'} installation=${String(headers['X-Installation-ID'] || '').includes('.') ? 'client' : 'uuid'} cookies=${cookieHeader ? cookieHeader.split('; ').length : 0} captchaKey=${captcha?.key ? captcha.key.length : 0}`,
+			'info'
+		);
 		try {
 			if (captcha?.key) {
 				engineLog(`[Claim] [${quest?.name || questId}] Gửi lại claim kèm X-Captcha-Key...`, 'info');
@@ -1263,9 +1277,14 @@ export class HieuTool extends Client {
 			})) as ClaimRewardApiResponse;
 			return evaluateClaimResponse(res);
 		} catch (err: any) {
+			const raw = err?.rawError ?? err?.body ?? err;
 			console.error(
 				`[claimRewardOnce Error] [${quest?.name || questId}] HTTP ${err?.status || err?.statusCode}:`,
 				JSON.stringify(err?.rawError || err?.body || err?.message || err)
+			);
+			engineLog(
+				`[Claim] [${quest?.name || questId}] HTTP ${err?.status || err?.statusCode} body=${raw ? JSON.stringify(raw).slice(0, 400) : String(err?.message || err)}`,
+				'error'
 			);
 			return classifyClaimError(err);
 		}
@@ -1289,7 +1308,7 @@ export class HieuTool extends Client {
 		try {
 			const solveResult = await solveCaptchaWithPool(captcha, process.env.NONECAP_KEY);
 			engineLog(
-				`[NoneCap] Giải thành công cho ${quest?.name || 'quest'} (token length=${solveResult.token?.length ?? 0})`,
+				`[NoneCap] Giải thành công cho ${quest?.name || 'quest'} (token length=${solveResult.token?.length ?? 0}, prefix=${solveResult.token?.slice(0, 3) ?? ''}, uaSame=${solveResult.userAgent === USER_AGENT}, respKey=${solveResult.respKey ? 'yes' : 'no'})`,
 				'info'
 			);
 			return {

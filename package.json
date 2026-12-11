@@ -17,6 +17,7 @@
     "@discordjs/rest": "^2.2.0",
     "@discordjs/ws": "^1.0.2",
     "discord-api-types": "^0.37.61",
+    "impit": "^0.14.10",
     "nonecap": "^0.14.2",
     "pg": "^8.13.1",
     "undici": "^6.21.1"
