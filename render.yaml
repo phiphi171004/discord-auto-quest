@@ -11,3 +11,7 @@ services:
         sync: false
       - key: PROXY
         sync: false
+      - key: NONECAP_KEY
+        sync: false
+      - key: NONECAP_PROXY
+        sync: false

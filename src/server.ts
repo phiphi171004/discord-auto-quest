@@ -39,6 +39,14 @@ import {
 	loginDiscordAccount,
 	sendDiscordMfaSms,
 	submitDiscordMfa,
+	getNonecapKeyPool,
+	setNonecapKeyPool,
+	checkNonecapKey,
+	maskNonecapKey,
+	hasNonecapKey,
+	onEngineLog,
+	onNonecapPoolChange,
+	NonecapKeyEntry,
 } from './engine';
 import {
 	initDb,
@@ -84,6 +92,60 @@ function sendSSE(event: string, data: unknown) {
 
 function broadcastLog(message: string, type: 'info' | 'success' | 'warn' | 'error' = 'info') {
 	sendSSE('log', { message, type, timestamp: new Date().toLocaleTimeString() });
+}
+
+// Log từ engine (NoneCap, claim, login) đi chung kênh SSE với server.
+onEngineLog((message, type) => broadcastLog(message, type));
+
+const NONECAP_KEYS_SETTING = 'nonecap_keys';
+
+function nonecapPublicState() {
+	const pool = getNonecapKeyPool();
+	return {
+		envKey: Boolean((process.env.NONECAP_KEY || '').trim()),
+		activeCount: pool.filter((e) => e.status === 'active').length,
+		keys: pool.map((e, index) => ({
+			index,
+			maskedKey: maskNonecapKey(e.key),
+			status: e.status,
+			usedCount: e.usedCount,
+			creditsBalance: e.creditsBalance ?? null,
+			planName: e.planName ?? null,
+			dailySolves: e.dailySolves ?? null,
+			remainingToday: e.remainingToday ?? null,
+			email: e.email ?? null,
+			lastError: e.lastError ?? null,
+			updatedAt: e.updatedAt ?? null,
+		})),
+	};
+}
+
+async function persistNonecapKeys(entries: NonecapKeyEntry[]): Promise<void> {
+	setNonecapKeyPool(entries);
+	await setSetting(NONECAP_KEYS_SETTING, JSON.stringify(getNonecapKeyPool()));
+}
+
+// Engine báo khi key bị đánh dấu exhausted/invalid hoặc usedCount tăng trong lúc chạy:
+// ghi lại trạng thái để restart không thử lại key chết.
+onNonecapPoolChange(() => {
+	setSetting(NONECAP_KEYS_SETTING, JSON.stringify(getNonecapKeyPool())).catch((err: any) => {
+		console.error('[NoneCap] Không lưu được trạng thái key vào DB:', err?.message || err);
+	});
+});
+
+async function loadNonecapKeysFromDb(): Promise<void> {
+	const raw = await getSetting(NONECAP_KEYS_SETTING);
+	if (!raw) return;
+	try {
+		const parsed = JSON.parse(raw);
+		if (Array.isArray(parsed)) {
+			setNonecapKeyPool(parsed as NonecapKeyEntry[]);
+			const active = getNonecapKeyPool().filter((e) => e.status === 'active').length;
+			console.log(`[NoneCap] Đã nạp ${active} key active từ Supabase.`);
+		}
+	} catch (err: any) {
+		console.error('[NoneCap] Không parse được nonecap_keys từ DB:', err?.message || err);
+	}
 }
 
 function readJsonBody(req: http.IncomingMessage): Promise<any> {
@@ -243,7 +305,10 @@ function reportClaimOutcome(q: Quest, token: string, outcome: ClaimRewardOutcome
 		broadcastLog(`★ Completed & Claimed: ${q.name}`, 'success');
 		sendSSE('quest-state', { questId: q.id, index, state: 'claimed', token });
 	} else if (outcome.status === 'captcha_required') {
-		broadcastLog(`⚠ ${q.name}: Discord yêu cầu CAPTCHA — vui lòng nhận quà thủ công trong ứng dụng Discord.`, 'warn');
+		broadcastLog(
+			`⚠ ${q.name}: Discord yêu cầu CAPTCHA nhưng chưa giải được — kiểm tra NoneCap key hoặc nhận quà thủ công trong ứng dụng Discord.`,
+			'warn'
+		);
 		sendSSE('quest-state', { questId: q.id, index, state: 'captcha_required', token });
 	} else if (!q.isCompleted()) {
 		broadcastLog(`✖ Chưa hoàn thành ${q.name}: ${outcome.error || 'Unknown error'}`, 'error');
@@ -529,6 +594,7 @@ const server = http.createServer(async (req, res) => {
 				accounts,
 				proxy: getProxy(),
 				dbConfigured: isDbConfigured(),
+				nonecap: nonecapPublicState(),
 			});
 			return;
 		}
@@ -554,6 +620,100 @@ const server = http.createServer(async (req, res) => {
 			} catch (err: any) {
 				sendJson(res, 200, { success: false, error: err?.message || 'Proxy connection failed', proxy: getProxy() });
 			}
+			return;
+		}
+
+		if (req.method === 'GET' && pathname === '/api/nonecap-keys') {
+			sendJson(res, 200, { success: true, ...nonecapPublicState() });
+			return;
+		}
+
+		if (req.method === 'POST' && pathname === '/api/nonecap-keys') {
+			const body = await readJsonBody(req);
+			const rawList: string[] = Array.isArray(body?.keys)
+				? body.keys.map((k: any) => String(k))
+				: String(body?.keys ?? '')
+						.split(/[\n\r,;\s]+/)
+						.map((k) => k.trim());
+			// Giữ thứ tự, bỏ trùng và bỏ key rỗng.
+			const keyList = Array.from(new Set(rawList.map((k) => k.trim()).filter(Boolean)));
+
+			const existing = new Map(getNonecapKeyPool().map((e) => [e.key, e]));
+			const entries: NonecapKeyEntry[] = [];
+			const results: Array<{ maskedKey: string; ok: boolean; status: string; error?: string }> = [];
+
+			for (const key of keyList) {
+				const prev = existing.get(key);
+				const check = await checkNonecapKey(key);
+				entries.push({
+					key,
+					status: check.status,
+					usedCount: prev?.usedCount ?? 0,
+					creditsBalance: check.creditsBalance,
+					planName: check.planName,
+					dailySolves: check.dailySolves,
+					remainingToday: check.remainingToday,
+					email: check.email,
+					lastError: check.ok ? null : check.error ?? null,
+					updatedAt: new Date().toISOString(),
+				});
+				results.push({
+					maskedKey: maskNonecapKey(key),
+					ok: check.ok,
+					status: check.status,
+					error: check.error,
+				});
+			}
+
+			await persistNonecapKeys(entries);
+			const state = nonecapPublicState();
+			sendSSE('nonecap-update', state);
+			broadcastLog(
+				`[NoneCap] Đã lưu ${entries.length} key (${state.activeCount} active, ${state.envKey ? 'có' : 'không'} key env)`,
+				'info'
+			);
+			sendJson(res, 200, { success: true, results, ...state });
+			return;
+		}
+
+		if (req.method === 'POST' && pathname === '/api/nonecap-keys/check-all') {
+			const entries = getNonecapKeyPool();
+			for (const entry of entries) {
+				const check = await checkNonecapKey(entry.key);
+				if (check.ok) {
+					entry.status = 'active';
+					entry.lastError = null;
+				} else if (check.status !== 'active') {
+					entry.status = check.status;
+					entry.lastError = check.error ?? null;
+				}
+				entry.creditsBalance = check.creditsBalance ?? entry.creditsBalance ?? null;
+				entry.planName = check.planName ?? entry.planName ?? null;
+				entry.dailySolves = check.dailySolves ?? entry.dailySolves ?? null;
+				entry.remainingToday = check.remainingToday ?? entry.remainingToday ?? null;
+				entry.email = check.email ?? entry.email ?? null;
+				entry.updatedAt = new Date().toISOString();
+			}
+			await persistNonecapKeys(entries);
+			const state = nonecapPublicState();
+			sendSSE('nonecap-update', state);
+			sendJson(res, 200, { success: true, ...state });
+			return;
+		}
+
+		if (req.method === 'POST' && pathname === '/api/nonecap-keys/delete') {
+			const { index } = await readJsonBody(req);
+			const entries = getNonecapKeyPool();
+			const idx = Number(index);
+			if (!Number.isInteger(idx) || idx < 0 || idx >= entries.length) {
+				throw new Error('Key index không hợp lệ');
+			}
+			const [removed] = entries.splice(idx, 1);
+			await persistNonecapKeys(entries);
+			const state = nonecapPublicState();
+			sendSSE('nonecap-update', state);
+			broadcastLog(`[NoneCap] Đã xóa key ${maskNonecapKey(removed?.key || '')}`, 'info');
+			sendJson(res, 200, { success: true, ...state });
 			return;
 		}
 
@@ -732,6 +892,12 @@ async function bootstrap() {
 		} else if (process.env.PROXY || getProxy()) {
 			const applied = setProxy(process.env.PROXY || getProxy());
 			console.log(`[Proxy] Using env PROXY: ${maskProxyUrl(applied)}`);
+		}
+		await loadNonecapKeysFromDb();
+		if (hasNonecapKey()) {
+			console.log('[NoneCap] Sẵn sàng tự động giải hCaptcha khi claim/login.');
+		} else {
+			console.log('[NoneCap] Chưa có key — claim gặp captcha sẽ báo cần xử lý thủ công.');
 		}
 	} catch (err: any) {
 		console.error('[Bootstrap DB Warning]:', err?.message || err);

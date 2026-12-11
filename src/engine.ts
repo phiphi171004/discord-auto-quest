@@ -6,6 +6,14 @@ import { RequestInit, Agent, ProxyAgent, Dispatcher, fetch as undiciFetch } from
 import { REST, DefaultRestOptions, ResponseLike } from '@discordjs/rest';
 import { WebSocketManager, WebSocketShard } from '@discordjs/ws';
 import { GatewaySendPayload, GatewayOpcodes } from 'discord-api-types/v10';
+import {
+	NoneCap,
+	SolveFailedError,
+	InsufficientCreditsError,
+	KeyCreditLimitError,
+	AuthenticationError,
+	PermissionError,
+} from 'nonecap';
 
 const customUndiciAgent = new Agent({
 	connect: {
@@ -39,6 +47,15 @@ export function normalizeProxyUrl(raw?: string | null): string | undefined {
 export function maskProxyUrl(proxyUrl?: string | null): string | null {
 	if (!proxyUrl) return null;
 	return proxyUrl.replace(/:([^:@/]+)@/, ':***@');
+}
+
+function isLocalProxy(proxyUrl: string): boolean {
+	try {
+		const u = new URL(proxyUrl);
+		return u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '::1';
+	} catch {
+		return false;
+	}
 }
 
 let activeProxyUrl: string | null =
@@ -234,6 +251,8 @@ export interface CaptchaChallengeInfo {
 	service?: string;
 	captchaKey?: string;
 	sitekey?: string;
+	rqdata?: string;
+	rqtoken?: string;
 	sessionId?: string;
 	userFlow?: string;
 }
@@ -255,6 +274,10 @@ export interface BalanceInfo {
 }
 
 const CLAIM_SUBMIT_TIMEOUT_MS = 60_000;
+const CLAIM_MAX_ATTEMPTS = 2;
+const CAPTCHA_SOLVE_TIMEOUT_MS = 300_000;
+const CAPTCHA_SOLVE_RETRY_PAUSE_MS = 1500;
+const NONECAP_ME_TIMEOUT_MS = 20_000;
 const DISCORD_QUEST_URL = 'https://discord.com/quest-home';
 const USER_AGENT =
 	'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) discord/1.0.9271 Chrome/138.0.7204.251 Electron/37.6.0 Safari/537.36';
@@ -373,7 +396,19 @@ export async function ensureClientSession(): Promise<void> {
 	return sessionInitPromise;
 }
 
-export function buildClientHeaders(token: string, userAgent: string = USER_AGENT): Record<string, string> {
+// Challenge captcha của lần claim bị chặn, để gắn lại X-Captcha-* khi replay request.
+interface PendingCaptchaChallenge {
+	key: string;
+	rqtoken?: string;
+	sessionId?: string;
+	userAgent?: string;
+}
+
+export function buildClientHeaders(
+	token: string,
+	userAgent: string = USER_AGENT,
+	captcha?: PendingCaptchaChallenge
+): Record<string, string> {
 	const chromeVerMatch = userAgent.match(/Chrome\/(\d+)/);
 	const chromeVer = chromeVerMatch ? chromeVerMatch[1] : '138';
 
@@ -405,6 +440,11 @@ export function buildClientHeaders(token: string, userAgent: string = USER_AGENT
 	const cookieStr = buildCookieHeader();
 	if (cookieStr) {
 		headers['Cookie'] = cookieStr;
+	}
+	if (captcha?.key) {
+		headers['X-Captcha-Key'] = captcha.key;
+		if (captcha.rqtoken) headers['X-Captcha-Rqtoken'] = captcha.rqtoken;
+		if (captcha.sessionId) headers['X-Captcha-Session-Id'] = captcha.sessionId;
 	}
 	return headers;
 }
@@ -618,11 +658,307 @@ function extractDiscordError(body: any, fallback: string): string {
 	return fallback;
 }
 
-function buildAuthHeaders(): Record<string, string> {
-	const base = buildClientHeaders('', USER_AGENT);
+function buildAuthHeaders(captcha?: PendingCaptchaChallenge): Record<string, string> {
+	const base = buildClientHeaders('', USER_AGENT, captcha);
 	delete base['Authorization'];
 	base['Referer'] = 'https://discord.com/login';
 	return base;
+}
+
+export interface CaptchaSolveResult {
+	token: string;
+	respKey: string | null;
+	userAgent: string;
+}
+
+export type NonecapKeyStatus = 'active' | 'exhausted' | 'invalid';
+
+export interface NonecapKeyEntry {
+	key: string;
+	status: NonecapKeyStatus;
+	usedCount: number;
+	creditsBalance?: number | null;
+	planName?: string | null;
+	dailySolves?: number | null;
+	remainingToday?: number | null;
+	email?: string | null;
+	lastError?: string | null;
+	updatedAt?: string | null;
+}
+
+export interface NonecapKeyCheck {
+	ok: boolean;
+	status: NonecapKeyStatus;
+	creditsBalance: number | null;
+	email: string | null;
+	planName: string | null;
+	dailySolves: number | null;
+	remainingToday: number | null;
+	error?: string;
+}
+
+let nonecapKeyPool: NonecapKeyEntry[] = [];
+let nonecapRotationCursor = 0;
+let engineLogHandler: ((message: string, type: 'info' | 'warn' | 'error') => void) | null = null;
+let nonecapPoolChangeListener: (() => void) | null = null;
+
+export function onEngineLog(handler: ((message: string, type: 'info' | 'warn' | 'error') => void) | null) {
+	engineLogHandler = handler;
+}
+
+export function onNonecapPoolChange(listener: (() => void) | null) {
+	nonecapPoolChangeListener = listener;
+}
+
+function notifyNonecapPoolChange() {
+	if (!nonecapPoolChangeListener) return;
+	try {
+		nonecapPoolChangeListener();
+	} catch {}
+}
+
+function engineLog(message: string, type: 'info' | 'warn' | 'error' = 'info') {
+	if (!engineLogHandler) return;
+	try {
+		engineLogHandler(message, type);
+	} catch {}
+}
+
+export function getNonecapKeyPool(): NonecapKeyEntry[] {
+	return nonecapKeyPool.map((e) => ({ ...e }));
+}
+
+export function setNonecapKeyPool(entries: NonecapKeyEntry[]) {
+	nonecapKeyPool = entries
+		.map(
+			(e): NonecapKeyEntry => ({
+				key: String(e.key || '').trim(),
+				status: (e.status === 'exhausted' || e.status === 'invalid' ? e.status : 'active') as NonecapKeyStatus,
+				usedCount: Number(e.usedCount) || 0,
+				creditsBalance: e.creditsBalance ?? null,
+				planName: e.planName ?? null,
+				dailySolves: e.dailySolves ?? null,
+				remainingToday: e.remainingToday ?? null,
+				email: e.email ?? null,
+				lastError: e.lastError ?? null,
+				updatedAt: e.updatedAt ?? null,
+			})
+		)
+		.filter((e) => Boolean(e.key));
+	if (nonecapRotationCursor >= nonecapKeyPool.length) nonecapRotationCursor = 0;
+}
+
+export function hasNonecapKey(): boolean {
+	return Boolean((process.env.NONECAP_KEY || '').trim()) || nonecapKeyPool.some((e) => e.status === 'active');
+}
+
+export function maskNonecapKey(key: string): string {
+	const trimmed = String(key || '').trim();
+	if (trimmed.length <= 12) return '***';
+	return `${trimmed.slice(0, 10)}...${trimmed.slice(-4)}`;
+}
+
+export function isQuotaExhaustedError(err: any): boolean {
+	if (!err) return false;
+	if (err instanceof InsufficientCreditsError || err instanceof KeyCreditLimitError) return true;
+	if (err?.status === 402) return true;
+	const code = String(err?.code || '').toLowerCase();
+	if (code === 'insufficient_credits' || code === 'key_credit_limit_exceeded' || code === 'ext_daily_limit') return true;
+	const msg = String(err?.message || '').toLowerCase();
+	return (
+		msg.includes('insufficient') ||
+		msg.includes('credit limit') ||
+		msg.includes('out of credits') ||
+		msg.includes('quota') ||
+		msg.includes('daily limit')
+	);
+}
+
+export function isInvalidKeyError(err: any): boolean {
+	if (!err) return false;
+	if (err instanceof AuthenticationError || err instanceof PermissionError) return true;
+	if (err?.status === 401 || err?.status === 403) return true;
+	const code = String(err?.code || '').toLowerCase();
+	if (code === 'account_locked' || code === 'unauthorized' || code === 'invalid_api_key') return true;
+	const msg = String(err?.message || '').toLowerCase();
+	return (
+		msg.includes('invalid or revoked api key') || msg.includes('authentication') || msg.includes('account locked')
+	);
+}
+
+export async function checkNonecapKey(key: string): Promise<NonecapKeyCheck> {
+	const trimmed = String(key || '').trim();
+	if (!trimmed) {
+		return {
+			ok: false,
+			status: 'invalid',
+			creditsBalance: null,
+			email: null,
+			planName: null,
+			dailySolves: null,
+			remainingToday: null,
+			error: 'Key rỗng',
+		};
+	}
+	try {
+		const acc = await new NoneCap({ apiKey: trimmed }).me({ signal: AbortSignal.timeout(NONECAP_ME_TIMEOUT_MS) });
+		return {
+			ok: true,
+			status: 'active',
+			creditsBalance: typeof acc.credits_balance === 'number' ? acc.credits_balance : null,
+			email: acc.email ?? null,
+			planName: acc.plan?.name ?? null,
+			dailySolves: acc.plan?.daily_solves ?? null,
+			remainingToday: acc.plan?.remaining_today ?? null,
+		};
+	} catch (err: any) {
+		const quota = isQuotaExhaustedError(err);
+		const invalid = isInvalidKeyError(err);
+		return {
+			ok: false,
+			// Lỗi mạng/không xác minh được không đủ căn cứ để đánh key là invalid: giữ active.
+			status: quota ? 'exhausted' : invalid ? 'invalid' : 'active',
+			creditsBalance: null,
+			email: null,
+			planName: null,
+			dailySolves: null,
+			remainingToday: null,
+			error: err?.message || String(err),
+		};
+	}
+}
+
+export async function solveCaptcha(captcha: CaptchaChallengeInfo, nonecapKey: string): Promise<CaptchaSolveResult> {
+	const sitekey = String(captcha.sitekey || '').trim();
+	if (!sitekey) {
+		throw new Error('Discord 400 không trả captcha_sitekey — không thể gửi NoneCap (thiếu sitekey)');
+	}
+	const nc = new NoneCap({ apiKey: nonecapKey });
+	const type = captcha.service === 'hcaptcha_enterprise' ? 'hcaptcha_enterprise' : 'hcaptcha';
+	const deadline = Date.now() + CAPTCHA_SOLVE_TIMEOUT_MS;
+	const rawNonecapProxy =
+		normalizeProxyUrl(process.env.NONECAP_PROXY) ||
+		(activeProxyUrl && !isLocalProxy(activeProxyUrl) ? activeProxyUrl : undefined);
+	engineLog(
+		`[NoneCap] Giải ${type} (sitekey=${sitekey}) qua proxy ${rawNonecapProxy ? maskProxyUrl(rawNonecapProxy) : 'không (IP NoneCap)'}`,
+		'info'
+	);
+
+	let lastFailure: SolveFailedError | null = null;
+	while (true) {
+		const remaining = deadline - Date.now();
+		if (remaining <= 0) break;
+		try {
+			const solve = await nc.solve(
+				{
+					type,
+					sitekey,
+					url: DISCORD_QUEST_URL,
+					...(captcha.rqdata ? { rqdata: captcha.rqdata } : {}),
+					// NoneCap phải giải bằng đúng UA mà request claim sẽ gửi, nếu không Discord có thể từ chối token.
+					user_agent: USER_AGENT,
+					...(rawNonecapProxy ? { proxy: rawNonecapProxy } : {}),
+				},
+				{ signal: AbortSignal.timeout(remaining), timeout: remaining }
+			);
+			if (!solve.token) throw new Error(`NoneCap trả về solve ${solve.status} không có token`);
+			return { token: solve.token, respKey: solve.resp_key ?? null, userAgent: solve.user_agent ?? USER_AGENT };
+		} catch (err: any) {
+			if (err instanceof SolveFailedError) {
+				lastFailure = err;
+				if (err.retryable && deadline - Date.now() > CAPTCHA_SOLVE_RETRY_PAUSE_MS) {
+					await new Promise((resolve) => setTimeout(resolve, CAPTCHA_SOLVE_RETRY_PAUSE_MS));
+					continue;
+				}
+				const detail = [err.solveCode, err.reason].filter(Boolean).join('/');
+				throw new Error(`NoneCap giải hCaptcha thất bại: ${detail || err.message}`);
+			}
+			if (err?.name === 'TimeoutError' || err?.code === 'ABORT_ERR') {
+				const detail = lastFailure ? `, solve cuối: ${lastFailure.solveCode}` : '';
+				throw new Error(`NoneCap timeout sau ${CAPTCHA_SOLVE_TIMEOUT_MS / 1000} giây${detail}`);
+			}
+			throw err;
+		}
+	}
+	throw new Error('NoneCap timeout, không có solve nào thành công');
+}
+
+export async function solveCaptchaWithPool(
+	captcha: CaptchaChallengeInfo,
+	fallbackKey?: string | null
+): Promise<CaptchaSolveResult> {
+	const activeEntries = nonecapKeyPool.filter((e) => e.status === 'active');
+
+	// Pool rỗng thì dùng key từ env (NONECAP_KEY) như một entry tạm.
+	if (activeEntries.length === 0) {
+		if (nonecapKeyPool.length > 0) {
+			throw new Error('Tất cả NoneCap key trong danh sách đều đã hết quota hoặc bị lỗi');
+		}
+		const envKey = (fallbackKey || process.env.NONECAP_KEY || '').trim();
+		if (!envKey) {
+			throw new Error('Chưa cấu hình NoneCap API key nào');
+		}
+		return solveCaptcha(captcha, envKey);
+	}
+
+	const total = nonecapKeyPool.length;
+	const startCursor = nonecapRotationCursor;
+	let tried = 0;
+	let lastErr: any = null;
+
+	while (tried < total) {
+		const idx = (startCursor + tried) % total;
+		tried++;
+		const entry = nonecapKeyPool[idx];
+		if (!entry || entry.status !== 'active') continue;
+
+		engineLog(`[NoneCap] Dùng key #${idx + 1} (${maskNonecapKey(entry.key)}) để giải captcha...`, 'info');
+		try {
+			const result = await solveCaptcha(captcha, entry.key);
+			entry.usedCount = (entry.usedCount || 0) + 1;
+			entry.lastError = null;
+			entry.updatedAt = new Date().toISOString();
+			nonecapRotationCursor = (idx + 1) % total;
+			// Cập nhật ngầm số dư credit mới nhất từ /v1/me
+			new NoneCap({ apiKey: entry.key })
+				.me({ signal: AbortSignal.timeout(NONECAP_ME_TIMEOUT_MS) })
+				.then((acc) => {
+					entry.creditsBalance = typeof acc.credits_balance === 'number' ? acc.credits_balance : null;
+					entry.email = acc.email ?? entry.email ?? null;
+					entry.planName = acc.plan?.name ?? null;
+					entry.dailySolves = acc.plan?.daily_solves ?? null;
+					entry.remainingToday = acc.plan?.remaining_today ?? null;
+					notifyNonecapPoolChange();
+				})
+				.catch(() => {});
+			notifyNonecapPoolChange();
+			return result;
+		} catch (err: any) {
+			lastErr = err;
+			if (isQuotaExhaustedError(err)) {
+				engineLog(`[NoneCap] Key #${idx + 1} (${maskNonecapKey(entry.key)}) hết quota -> chuyển key tiếp theo`, 'warn');
+				entry.status = 'exhausted';
+				entry.lastError = err?.message || 'Hết quota / credits';
+				entry.updatedAt = new Date().toISOString();
+				nonecapRotationCursor = (idx + 1) % total;
+				notifyNonecapPoolChange();
+				continue;
+			}
+			if (isInvalidKeyError(err)) {
+				engineLog(`[NoneCap] Key #${idx + 1} (${maskNonecapKey(entry.key)}) không hợp lệ -> chuyển key tiếp theo`, 'warn');
+				entry.status = 'invalid';
+				entry.lastError = err?.message || 'Key không hợp lệ hoặc bị khóa';
+				entry.updatedAt = new Date().toISOString();
+				nonecapRotationCursor = (idx + 1) % total;
+				notifyNonecapPoolChange();
+				continue;
+			}
+			// Lỗi solve/mạng không phải do key -> dừng, không đốt các key còn lại.
+			throw err;
+		}
+	}
+
+	throw lastErr || new Error('Tất cả NoneCap key đều đã hết quota hoặc không hợp lệ');
 }
 
 export async function loginDiscordAccount(login: string, password: string): Promise<DiscordLoginResult> {
@@ -636,54 +972,90 @@ export async function loginDiscordAccount(login: string, password: string): Prom
 		gift_code_sku_id: null,
 	};
 
-	const res = await fetchWithProxyTransport(
-		'https://discord.com/api/v9/auth/login',
-		{
-			method: 'POST',
-			headers: buildAuthHeaders(),
-			body: JSON.stringify(payload),
-		},
-		activeProxyUrl
-	);
-	updateCookiesFromResponse(res);
+	let pendingCaptcha: PendingCaptchaChallenge | undefined;
+	for (let attempt = 1; attempt <= CLAIM_MAX_ATTEMPTS; attempt++) {
+		const headers = buildAuthHeaders(pendingCaptcha);
+		pendingCaptcha = undefined;
 
-	let body: any = null;
-	try {
-		body = await res.json();
-	} catch {}
+		const res = await fetchWithProxyTransport(
+			'https://discord.com/api/v9/auth/login',
+			{
+				method: 'POST',
+				headers,
+				body: JSON.stringify(payload),
+			},
+			activeProxyUrl
+		);
+		updateCookiesFromResponse(res);
 
-	if ((res as any).ok && body) {
-		if (body.token) {
-			return { ok: true, status: 'success', token: body.token, userId: body.user_id };
+		let body: any = null;
+		try {
+			body = await res.json();
+		} catch {}
+
+		if ((res as any).ok && body) {
+			if (body.token) {
+				return { ok: true, status: 'success', token: body.token, userId: body.user_id };
+			}
+			if (body.mfa && body.ticket) {
+				return {
+					ok: false,
+					status: 'mfa_required',
+					ticket: body.ticket,
+					totp: Boolean(body.totp),
+					sms: Boolean(body.sms),
+					backup: Boolean(body.backup),
+					loginInstanceId: body.login_instance_id ?? null,
+					userId: body.user_id,
+				};
+			}
+			return { ok: false, status: 'failed', error: 'Discord không trả về token sau khi đăng nhập' };
 		}
-		if (body.mfa && body.ticket) {
-			return {
-				ok: false,
-				status: 'mfa_required',
-				ticket: body.ticket,
-				totp: Boolean(body.totp),
-				sms: Boolean(body.sms),
-				backup: Boolean(body.backup),
-				loginInstanceId: body.login_instance_id ?? null,
-				userId: body.user_id,
+
+		if (body && body.captcha_key) {
+			if (attempt >= CLAIM_MAX_ATTEMPTS) {
+				return { ok: false, status: 'captcha_required', error: 'Đăng nhập yêu cầu Captcha nhưng vượt quá số lần thử' };
+			}
+			if (!hasNonecapKey()) {
+				return {
+					ok: false,
+					status: 'captcha_required',
+					error: 'Discord yêu cầu CAPTCHA khi đăng nhập nhưng chưa có NoneCap key — hãy thêm key ở mục NoneCap, hoặc đăng nhập trên Discord chính thức rồi nhập token thủ công.',
+				};
+			}
+			const challenge: CaptchaChallengeInfo = {
+				service: body.captcha_service || 'hcaptcha',
+				captchaKey: Array.isArray(body.captcha_key) ? body.captcha_key[0] : body.captcha_key,
+				sitekey: body.captcha_sitekey,
+				rqdata: body.captcha_rqdata,
+				rqtoken: body.captcha_rqtoken,
+				sessionId: body.captcha_session_id,
+				userFlow: body.user_flow,
 			};
+			try {
+				engineLog('[NoneCap] Đăng nhập bị chặn bởi hCaptcha — đang giải...', 'info');
+				const solved = await solveCaptchaWithPool(challenge, process.env.NONECAP_KEY);
+				pendingCaptcha = {
+					key: solved.token,
+					rqtoken: challenge.rqtoken,
+					sessionId: challenge.sessionId,
+					userAgent: solved.userAgent,
+				};
+				await new Promise((r) => setTimeout(r, 1000));
+				continue;
+			} catch (err: any) {
+				return { ok: false, status: 'captcha_required', error: `Giải Captcha đăng nhập thất bại: ${err?.message || err}` };
+			}
 		}
-		return { ok: false, status: 'failed', error: 'Discord không trả về token sau khi đăng nhập' };
-	}
 
-	if (body && body.captcha_key) {
 		return {
 			ok: false,
-			status: 'captcha_required',
-			error: 'Discord yêu cầu xác minh CAPTCHA khi đăng nhập — vui lòng đăng nhập trên Discord chính thức rồi nhập token thủ công.',
+			status: 'failed',
+			error: extractDiscordError(body, `HTTP ${(res as any).status || 400}`),
 		};
 	}
 
-	return {
-		ok: false,
-		status: 'failed',
-		error: extractDiscordError(body, `HTTP ${(res as any).status || 400}`),
-	};
+	return { ok: false, status: 'failed', error: 'Đăng nhập thất bại' };
 }
 
 export async function sendDiscordMfaSms(ticket: string): Promise<{ ok: boolean; phone?: string; error?: string }> {
@@ -756,11 +1128,21 @@ export async function submitDiscordMfa(params: {
 	};
 }
 
+// Hàng đợi claim dùng chung theo token để 2 HieuTool instance (farm runner và claim lẻ)
+// không claim song song cùng một account / vượt concurrency NoneCap.
+const claimQueues = new Map<string, Promise<unknown>>();
+
+function enqueueTokenClaim<T>(token: string, task: () => Promise<T>): Promise<T> {
+	const prev = claimQueues.get(token) ?? Promise.resolve();
+	const run = prev.then(task);
+	claimQueues.set(token, run.catch(() => undefined));
+	return run;
+}
+
 export class HieuTool extends Client {
 	public quests: QuestStore | null = null;
 	public ws: WebSocketManager;
 	private rawToken: string;
-	private claimQueue: Promise<any> = Promise.resolve();
 
 	constructor(token: string) {
 		const rest = new REST({
@@ -809,26 +1191,71 @@ export class HieuTool extends Client {
 			return { ok: true, status: 'already_claimed', claimedAt: quest.userStatus?.claimed_at ?? null };
 		}
 
-		const task = this.claimQueue.then(async () => {
+		// Xếp hàng tuần tự: nhiều quest xong cùng lúc sẽ không đụng rate-limit Discord / concurrency NoneCap.
+		return enqueueTokenClaim(this.rawToken, async () => {
 			try {
 				await ensureClientSession();
-				return await this.claimRewardOnce(questId, quest, location);
+				return await this.runClaimRewardSerial(questId, quest, location);
 			} finally {
 				await new Promise((r) => setTimeout(r, 1000));
 			}
 		});
-		this.claimQueue = task.catch(() => {});
-		return task;
+	}
+
+	private async runClaimRewardSerial(
+		questId: string,
+		quest?: Quest | null,
+		location: number = QUEST_LOCATION_HOME_DESKTOP
+	): Promise<ClaimRewardOutcome> {
+		let pendingCaptcha: PendingCaptchaChallenge | undefined;
+		let attempt = 0;
+		while (attempt < CLAIM_MAX_ATTEMPTS) {
+			attempt++;
+			const outcome = await this.claimRewardOnce(questId, quest, location, pendingCaptcha);
+			pendingCaptcha = undefined;
+
+			if (outcome.ok || outcome.status !== 'captcha_required') {
+				return outcome;
+			}
+			if (!outcome.captcha) {
+				outcome.error = `${outcome.error ?? 'Discord returned no captcha challenge'}: no usable challenge to solve`;
+				return outcome;
+			}
+			if (!hasNonecapKey()) {
+				return outcome;
+			}
+			if (attempt >= CLAIM_MAX_ATTEMPTS) {
+				break;
+			}
+
+			engineLog(`[Claim] [${quest?.name || questId}] Lần claim ${attempt} bị chặn Captcha, đang giải...`, 'info');
+			const solved = await this.solveChallenge(outcome.captcha, quest);
+			if (!solved.ok || !solved.challenge) {
+				return solved.outcome;
+			}
+			pendingCaptcha = solved.challenge;
+			await new Promise((r) => setTimeout(r, 1000 + Math.random() * 1000));
+		}
+
+		return {
+			ok: false,
+			status: 'failed',
+			error: `Đã thử nhận thưởng ${CLAIM_MAX_ATTEMPTS} lần nhưng không thành công do Captcha`,
+		};
 	}
 
 	private async claimRewardOnce(
 		questId: string,
 		quest?: Quest | null,
-		location: number = QUEST_LOCATION_HOME_DESKTOP
+		location: number = QUEST_LOCATION_HOME_DESKTOP,
+		captcha?: PendingCaptchaChallenge
 	): Promise<ClaimRewardOutcome> {
 		const payload = buildClaimRewardPayload(quest, location);
-		const headers = buildClientHeaders(this.rawToken, USER_AGENT);
+		const headers = buildClientHeaders(this.rawToken, USER_AGENT, captcha);
 		try {
+			if (captcha?.key) {
+				engineLog(`[Claim] [${quest?.name || questId}] Gửi lại claim kèm X-Captcha-Key...`, 'info');
+			}
 			const res = (await this.rest.post(`/quests/${questId}/claim-reward`, {
 				body: payload,
 				headers,
@@ -841,6 +1268,50 @@ export class HieuTool extends Client {
 				JSON.stringify(err?.rawError || err?.body || err?.message || err)
 			);
 			return classifyClaimError(err);
+		}
+	}
+
+	private async solveChallenge(
+		captcha: CaptchaChallengeInfo,
+		quest?: Quest | null
+	): Promise<{ ok: boolean; challenge?: PendingCaptchaChallenge; outcome: ClaimRewardOutcome }> {
+		if (!hasNonecapKey()) {
+			return {
+				ok: false,
+				outcome: {
+					ok: false,
+					status: 'captcha_required',
+					error: 'Discord yêu cầu CAPTCHA nhưng chưa cấu hình NoneCap key',
+				},
+			};
+		}
+
+		try {
+			const solveResult = await solveCaptchaWithPool(captcha, process.env.NONECAP_KEY);
+			engineLog(
+				`[NoneCap] Giải thành công cho ${quest?.name || 'quest'} (token length=${solveResult.token?.length ?? 0})`,
+				'info'
+			);
+			return {
+				ok: true,
+				challenge: {
+					key: solveResult.token,
+					rqtoken: captcha.rqtoken,
+					sessionId: captcha.sessionId,
+					userAgent: solveResult.userAgent,
+				},
+				outcome: { ok: true, status: 'claimed' },
+			};
+		} catch (solveErr: any) {
+			engineLog(`[NoneCap] Giải captcha thất bại: ${solveErr?.message ?? solveErr}`, 'error');
+			return {
+				ok: false,
+				outcome: {
+					ok: false,
+					status: 'failed',
+					error: `NoneCap giải captcha thất bại: ${solveErr?.message ?? solveErr}`,
+				},
+			};
 		}
 	}
 }
@@ -923,10 +1394,12 @@ export function classifyClaimError(err: any): ClaimRewardOutcome {
 				service: body.captcha_service,
 				captchaKey: Array.isArray(body.captcha_key) ? body.captcha_key[0] : body.captcha_key,
 				sitekey: body.captcha_sitekey,
+				rqdata: body.captcha_rqdata,
+				rqtoken: body.captcha_rqtoken,
 				sessionId: body.captcha_session_id,
 				userFlow: body.user_flow,
 			},
-			error: `Discord yêu cầu xác minh CAPTCHA (${body.captcha_service || 'hcaptcha'}) — vui lòng nhận quà thủ công trong ứng dụng Discord.`,
+			error: `Discord yêu cầu xác minh CAPTCHA (${body.captcha_service || 'hcaptcha'}) — sẽ tự giải nếu đã cấu hình NoneCap key.`,
 			raw: body,
 		};
 	}
@@ -943,6 +1416,16 @@ export function classifyClaimError(err: any): ClaimRewardOutcome {
 			status: 'verification_required',
 			httpStatus,
 			error: `Tài khoản cần xác minh email trước khi nhận quà (${msg})`,
+			raw: body,
+		};
+	}
+
+	if (code === 10008) {
+		return {
+			ok: false,
+			status: 'failed',
+			httpStatus,
+			error: `[${code}] ${msg}: Token Captcha bị Discord từ chối (lệch fingerprint / rqtoken / User-Agent)`,
 			raw: body,
 		};
 	}

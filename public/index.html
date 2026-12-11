@@ -555,11 +555,27 @@ tbody tr:last-child td { border-bottom: none; }
     </div>
   </section>
 
+  <!-- NONECAP -->
+  <section class="card">
+    <div class="card-title">
+      <span>NoneCap — Tự động giải hCaptcha khi claim &amp; đăng nhập (lưu trên Supabase)</span>
+      <span id="nonecap-badge" class="badge">Chưa cấu hình</span>
+    </div>
+    <textarea id="nonecap-input" rows="3" placeholder="Dán 1 hoặc nhiều NoneCap API key (nc_live_...), mỗi dòng 1 key. Lưu sẽ thay thế danh sách hiện có; key được xác minh qua /v1/me trước khi lưu."></textarea>
+    <div class="row">
+      <button class="btn btn-green" onclick="saveNonecapKeys()">Lưu &amp; Kiểm tra</button>
+      <button class="btn btn-cyan" onclick="refreshNonecapKeys()">↻ Làm mới số dư</button>
+      <button class="btn btn-red" onclick="clearNonecapKeys()">Xóa tất cả key</button>
+      <span class="muted" id="nonecap-summary"></span>
+    </div>
+    <div id="nonecap-list" class="muted" style="margin-top:10px;"></div>
+  </section>
+
   <!-- CONTROLS -->
   <section class="card">
     <div class="card-title">
       <span>Điều khiển tài khoản & nhiệm vụ</span>
-      <span class="muted">Nếu Discord yêu cầu CAPTCHA khi nhận quà, hoàn tất thủ công trong ứng dụng Discord.</span>
+      <span class="muted">Claim gặp hCaptcha sẽ tự giải nếu có NoneCap key; không có key thì phải nhận quà thủ công trong Discord.</span>
     </div>
     <div class="row">
       <select id="run-mode" style="width:auto; min-width:220px;">
@@ -789,6 +805,7 @@ async function init() {
     document.getElementById('stat-db').textContent = cfg.dbConfigured ? 'SUPABASE OK' : 'NO DB';
     accounts = cfg.accounts || [];
     updateProxyBadge(cfg.proxy);
+    updateNonecapBadge(cfg.nonecap || {});
     renderAccounts();
     await reloadAllAccounts();
     testProxyIp(true);
@@ -808,6 +825,9 @@ function connectSSE() {
   es.addEventListener('proxy-update', (e) => {
     const d = JSON.parse(e.data);
     updateProxyBadge(d.proxy);
+  });
+  es.addEventListener('nonecap-update', (e) => {
+    updateNonecapBadge(JSON.parse(e.data));
   });
   es.addEventListener('status', (e) => {
     const d = JSON.parse(e.data);
@@ -897,6 +917,111 @@ async function testProxyIp(silent = false) {
   }
 }
 
+let nonecapState = { envKey: false, activeCount: 0, keys: [] };
+
+function updateNonecapBadge(state) {
+  nonecapState = {
+    envKey: Boolean(state?.envKey),
+    activeCount: Number(state?.activeCount) || 0,
+    keys: Array.isArray(state?.keys) ? state.keys : [],
+  };
+  const badge = document.getElementById('nonecap-badge');
+  if (nonecapState.activeCount > 0) {
+    badge.textContent = `ACTIVE ${nonecapState.activeCount} KEY`;
+    badge.className = 'badge badge-green';
+  } else if (nonecapState.keys.length > 0) {
+    badge.textContent = 'KEY KHÔNG KHẢ DỤNG';
+    badge.className = 'badge badge-red';
+  } else if (nonecapState.envKey) {
+    badge.textContent = 'DÙNG KEY ENV';
+    badge.className = 'badge badge-cyan';
+  } else {
+    badge.textContent = 'Chưa cấu hình';
+    badge.className = 'badge badge-amber';
+  }
+  document.getElementById('nonecap-summary').textContent =
+    nonecapState.envKey ? 'Có NONECAP_KEY từ env làm dự phòng.' : '';
+  renderNonecapList();
+}
+
+function renderNonecapList() {
+  const box = document.getElementById('nonecap-list');
+  if (!box) return;
+  const keys = nonecapState.keys || [];
+  if (!keys.length) {
+    box.innerHTML = 'Chưa có key nào. Thêm key để bật tự động giải hCaptcha khi claim và đăng nhập.';
+    return;
+  }
+  box.innerHTML = keys.map((k) => {
+    const statusColor = k.status === 'active' ? 'var(--green)' : k.status === 'exhausted' ? 'var(--amber)' : '#fda4af';
+    const bits = [`<code>${escapeHtml(k.maskedKey)}</code>`, `<span style="color:${statusColor}">${escapeHtml(k.status)}</span>`];
+    if (k.creditsBalance !== null && k.creditsBalance !== undefined) bits.push(`${k.creditsBalance} credits`);
+    if (k.planName) bits.push(escapeHtml(k.planName));
+    if (k.remainingToday !== null && k.remainingToday !== undefined) bits.push(`còn ${k.remainingToday} solve hôm nay`);
+    if (k.usedCount) bits.push(`đã dùng ${k.usedCount}`);
+    if (k.email) bits.push(escapeHtml(k.email));
+    return `<div class="row" style="justify-content:space-between; gap:10px; padding:5px 0; border-bottom:1px dashed rgba(255,255,255,.06);">
+      <span>${bits.join(' · ')}${k.lastError ? `<br><span style="color:#fda4af;font-size:11px">${escapeHtml(k.lastError)}</span>` : ''}</span>
+      <button class="btn btn-sm btn-red" onclick="deleteNonecapKey(${k.index})">Xóa</button>
+    </div>`;
+  }).join('');
+}
+
+async function saveNonecapKeys() {
+  try {
+    const raw = document.getElementById('nonecap-input').value.trim();
+    if (!raw) return notify('Vui lòng dán ít nhất 1 NoneCap key', 'warn');
+    notify('Đang xác minh key qua NoneCap /v1/me...', 'info');
+    const res = await api('/api/nonecap-keys', { method: 'POST', body: JSON.stringify({ keys: raw }) });
+    document.getElementById('nonecap-input').value = '';
+    updateNonecapBadge(res);
+    const failed = (res.results || []).filter((r) => !r.ok);
+    if (failed.length) {
+      notify(`Đã lưu ${(res.results || []).length} key, ${failed.length} key không xác minh được: ${failed[0].error || failed[0].status}`, 'warn', 'NoneCap', 6000);
+    } else {
+      notify('Đã lưu và xác minh NoneCap key', 'success');
+    }
+  } catch (err) {
+    notify(err.message, 'error');
+  }
+}
+
+async function refreshNonecapKeys() {
+  try {
+    const res = await api('/api/nonecap-keys/check-all', { method: 'POST', body: JSON.stringify({}) });
+    updateNonecapBadge(res);
+    notify('Đã cập nhật số dư / trạng thái NoneCap', 'success');
+  } catch (err) {
+    notify(err.message, 'error');
+  }
+}
+
+async function clearNonecapKeys() {
+  const ok = await customConfirm({
+    title: 'Xóa toàn bộ NoneCap key',
+    message: 'Xóa tất cả NoneCap key khỏi Supabase? Sau đó claim gặp captcha sẽ phải nhận thủ công.',
+    confirmText: 'Xóa tất cả',
+  });
+  if (!ok) return;
+  try {
+    const res = await api('/api/nonecap-keys', { method: 'POST', body: JSON.stringify({ keys: '' }) });
+    updateNonecapBadge(res);
+    notify('Đã xóa toàn bộ NoneCap key', 'info');
+  } catch (err) {
+    notify(err.message, 'error');
+  }
+}
+
+async function deleteNonecapKey(index) {
+  try {
+    const res = await api('/api/nonecap-keys/delete', { method: 'POST', body: JSON.stringify({ index }) });
+    updateNonecapBadge(res);
+    notify('Đã xóa NoneCap key', 'info');
+  } catch (err) {
+    notify(err.message, 'error');
+  }
+}
+
 async function reloadAllAccounts() {
   updateHeaderTotals();
   for (const acc of accounts) {
@@ -916,7 +1041,7 @@ function renderStateBadge(q) {
   if (s === 'claimed' || q.isClaimed) return '<span class="badge badge-green">✓ ĐÃ NHẬN</span>';
   if (s === 'claiming') return '<span class="badge badge-cyan">⏳ ĐANG CLAIM</span>';
   if (s === 'working') return '<span class="badge badge-cyan">● ĐANG CHẠY</span>';
-  if (s === 'captcha_required') return '<span class="badge badge-amber">⚠ CẦN CAPTCHA THỦ CÔNG</span>';
+  if (s === 'captcha_required') return '<span class="badge badge-amber">⚠ CẦN CAPTCHA (KIỂM TRA NONECAP)</span>';
   if (s === 'claim_failed') return '<span class="badge badge-amber">⚠ CLAIM SAU</span>';
   if (s === 'failed') return '<span class="badge badge-red">✖ LỖI</span>';
   if (q.isCompleted) return '<span class="badge badge-green">✓ XONG (CHỜ CLAIM)</span>';
@@ -1114,7 +1239,7 @@ async function claimQuest(encodedToken, questId) {
     } else {
       const isCap = res.outcome?.status === 'captcha_required';
       updateQuestRow(token, questId, { state: isCap ? 'captcha_required' : 'claim_failed' });
-      notify(res.outcome?.error || 'Claim thất bại', isCap ? 'warn' : 'error', isCap ? 'Cần xác minh thủ công' : 'Claim thất bại', 5500);
+      notify(res.outcome?.error || 'Claim thất bại', isCap ? 'warn' : 'error', isCap ? 'Chưa giải được CAPTCHA' : 'Claim thất bại', 5500);
     }
   } catch (err) {
     notify(err.message, 'error');
