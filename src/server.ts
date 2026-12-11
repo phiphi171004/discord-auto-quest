@@ -67,9 +67,58 @@ const PUBLIC_INDEX_PATH = path.resolve(__dirname, '..', 'public', 'index.html');
 
 const runningSingleQuests = new Set<string>();
 const botPoolByToken = new Map<string, HieuTool>();
+const activeAccountTokens = new Set<string>();
+const liveQuestStates = new Map<string, Map<string, { state?: string; progress?: number; target?: number }>>();
+const recentLogs: { message: string; type: string; timestamp: string }[] = [];
+const MAX_RECENT_LOGS = 80;
 let singleRunAborted = false;
 let isRunning = false;
 let sseClients: http.ServerResponse[] = [];
+
+function recordLiveQuestState(
+	token: string,
+	questId: string,
+	patch: { state?: string; progress?: number; target?: number }
+) {
+	if (!token || !questId) return;
+	let byQuest = liveQuestStates.get(token);
+	if (!byQuest) {
+		byQuest = new Map();
+		liveQuestStates.set(token, byQuest);
+	}
+	const prev = byQuest.get(questId) ?? {};
+	byQuest.set(questId, {
+		...prev,
+		...(patch.state !== undefined ? { state: patch.state } : {}),
+		...(typeof patch.progress === 'number' ? { progress: patch.progress } : {}),
+		...(typeof patch.target === 'number' ? { target: patch.target } : {}),
+	});
+}
+
+function clearRunningLiveStates() {
+	activeAccountTokens.clear();
+	for (const byQuest of liveQuestStates.values()) {
+		for (const [qid, entry] of byQuest.entries()) {
+			if (entry.state === 'working' || entry.state === 'claiming' || entry.state === 'waiting') {
+				byQuest.delete(qid);
+			}
+		}
+	}
+}
+
+function getLiveRunSnapshot() {
+	const questStates: Record<string, Record<string, { state?: string; progress?: number; target?: number }>> = {};
+	for (const [tok, byQuest] of liveQuestStates.entries()) {
+		if (byQuest.size === 0) continue;
+		questStates[tok] = Object.fromEntries(byQuest.entries());
+	}
+	return {
+		isRunning: isRunning || runningSingleQuests.size > 0,
+		runningTokens: Array.from(activeAccountTokens),
+		questStates,
+		recentLogs,
+	};
+}
 
 function getOrCreateBot(token: string): HieuTool {
 	const key = token.trim();
@@ -82,6 +131,18 @@ function getOrCreateBot(token: string): HieuTool {
 }
 
 function sendSSE(event: string, data: unknown) {
+	if (data && typeof data === 'object') {
+		const d = data as any;
+		if (event === 'quest-state' && d.token && d.questId) {
+			recordLiveQuestState(d.token, d.questId, { state: d.state });
+		} else if (event === 'quest-progress' && d.token && d.questId) {
+			recordLiveQuestState(d.token, d.questId, { progress: d.progress, target: d.target });
+		} else if (event === 'quests-start' && d.token && Array.isArray(d.quests)) {
+			for (const q of d.quests) {
+				if (q?.id) recordLiveQuestState(d.token, q.id, { state: q.state, target: q.target });
+			}
+		}
+	}
 	const msg = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 	for (const client of sseClients) {
 		try {
@@ -91,7 +152,12 @@ function sendSSE(event: string, data: unknown) {
 }
 
 function broadcastLog(message: string, type: 'info' | 'success' | 'warn' | 'error' = 'info') {
-	sendSSE('log', { message, type, timestamp: new Date().toLocaleTimeString() });
+	const entry = { message, type, timestamp: new Date().toLocaleTimeString() };
+	recentLogs.push(entry);
+	if (recentLogs.length > MAX_RECENT_LOGS) {
+		recentLogs.splice(0, recentLogs.length - MAX_RECENT_LOGS);
+	}
+	sendSSE('log', entry);
 }
 
 // Log từ engine (NoneCap, claim, login) đi chung kênh SSE với server.
@@ -331,6 +397,7 @@ function reportClaimOutcome(q: Quest, token: string, outcome: ClaimRewardOutcome
 
 async function runFarmingForToken(token: string, mode: 'sequential' | 'parallel', targetQuestId?: string) {
 	const bot = new HieuTool(token);
+	activeAccountTokens.add(token);
 	try {
 		const user = (await bot.rest.get('/users/@me')) as any;
 		broadcastLog(`Connected as ${user.username} (ID: ${user.id})`, 'success');
@@ -449,6 +516,8 @@ async function runFarmingForToken(token: string, mode: 'sequential' | 'parallel'
 	} catch (err: any) {
 		broadcastLog(`Execution error: ${err?.message || err}`, 'error');
 		throw err;
+	} finally {
+		activeAccountTokens.delete(token);
 	}
 }
 
@@ -458,7 +527,9 @@ async function runSingleQuest(token: string, questId: string) {
 		throw new Error('Quest is already running!');
 	}
 	runningSingleQuests.add(runKey);
+	activeAccountTokens.add(token);
 	singleRunAborted = false;
+	sendSSE('status', { isRunning: true });
 	const bot = getOrCreateBot(token);
 
 	try {
@@ -503,7 +574,12 @@ async function runSingleQuest(token: string, questId: string) {
 		sendSSE('quest-state', { questId, state: 'failed', token });
 	} finally {
 		runningSingleQuests.delete(runKey);
+		const stillHasSingleForToken = Array.from(runningSingleQuests).some((k) => k.startsWith(`${token.trim()}:`));
+		if (!stillHasSingleForToken && !isRunning) {
+			activeAccountTokens.delete(token);
+		}
 		if (!isRunning && runningSingleQuests.size === 0) {
+			clearRunningLiveStates();
 			sendSSE('status', { isRunning: false });
 		}
 	}
@@ -512,6 +588,7 @@ async function runSingleQuest(token: string, questId: string) {
 async function runFarmingAll(mode: 'sequential' | 'parallel', targetToken?: string, targetQuestId?: string) {
 	if (isRunning) throw new Error('Farming is already running!');
 	isRunning = true;
+	sendSSE('status', { isRunning: true });
 
 	const accounts = await listAccounts();
 	if (accounts.length === 0) {
@@ -543,6 +620,7 @@ async function runFarmingAll(mode: 'sequential' | 'parallel', targetToken?: stri
 		}
 	} finally {
 		isRunning = false;
+		clearRunningLiveStates();
 		broadcastLog('✨ Hoàn tất phiên chạy.', 'success');
 		sendSSE('status', { isRunning: false });
 	}
@@ -599,6 +677,7 @@ const server = http.createServer(async (req, res) => {
 			'X-Accel-Buffering': 'no',
 		});
 		res.write(`data: ${JSON.stringify({ type: 'connected' })}\n\n`);
+		res.write(`event: live-snapshot\ndata: ${JSON.stringify(getLiveRunSnapshot())}\n\n`);
 		sseClients.push(res);
 		const heartbeat = setInterval(() => {
 			try {
@@ -615,8 +694,10 @@ const server = http.createServer(async (req, res) => {
 	try {
 		if (req.method === 'GET' && pathname === '/api/config') {
 			const accounts = await listAccounts();
+			const liveState = getLiveRunSnapshot();
 			sendJson(res, 200, {
-				isRunning,
+				isRunning: liveState.isRunning,
+				liveState,
 				accounts,
 				proxy: getProxy(),
 				dbConfigured: isDbConfigured(),
@@ -884,6 +965,7 @@ const server = http.createServer(async (req, res) => {
 		if (req.method === 'POST' && pathname === '/api/stop') {
 			isRunning = false;
 			singleRunAborted = true;
+			clearRunningLiveStates();
 			broadcastLog('⛔ Farming stopped by user', 'warn');
 			sendSSE('status', { isRunning: false });
 			sendJson(res, 200, { success: true });

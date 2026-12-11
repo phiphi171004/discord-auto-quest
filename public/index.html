@@ -1055,27 +1055,75 @@ async function api(url, opts = {}) {
   return data;
 }
 
+let lastLiveSnapshot = null;
+
+function applyLiveSnapshot(snap, hydrateLogs = false) {
+  if (!snap || typeof snap !== 'object') return;
+  lastLiveSnapshot = snap;
+  globalRunning = Boolean(snap.isRunning);
+  runningAccountTokens.clear();
+  if (Array.isArray(snap.runningTokens)) {
+    for (const tok of snap.runningTokens) runningAccountTokens.add(tok);
+  }
+  const byToken = snap.questStates || {};
+  for (const [token, qMap] of Object.entries(byToken)) {
+    const detail = accountDetails[token];
+    if (!detail || !qMap) continue;
+    const list = [...(detail.quests || []), ...(detail.claimableQuests || [])];
+    for (const [questId, st] of Object.entries(qMap)) {
+      const q = list.find((item) => item.id === questId);
+      if (!q || !st) continue;
+      if (typeof st.progress === 'number') q.progress = Math.max(q.progress || 0, st.progress);
+      if (typeof st.target === 'number' && st.target > 0) q.target = st.target;
+      if (q.target > 0 && q.progress >= q.target) q.isCompleted = true;
+      if (st.state) {
+        q.uiState = st.state;
+        if (st.state === 'claimed') {
+          q.isClaimed = true;
+          q.isCompleted = true;
+        }
+      }
+    }
+  }
+  if (hydrateLogs && Array.isArray(snap.recentLogs) && snap.recentLogs.length > 0) {
+    const logBox = document.getElementById('log-box');
+    if (logBox && logBox.childElementCount === 0) {
+      for (const entry of snap.recentLogs) {
+        appendLog(entry.message, entry.type, entry.timestamp);
+      }
+    }
+  }
+  syncRunControls();
+  renderAccounts();
+}
+
 async function init() {
   try {
     const cfg = await api('/api/config');
     globalRunning = Boolean(cfg.isRunning);
+    if (cfg.liveState) applyLiveSnapshot(cfg.liveState, true);
     syncRunControls();
     document.getElementById('stat-db').textContent = cfg.dbConfigured ? 'SUPABASE OK' : 'NO DB';
     accounts = cfg.accounts || [];
     updateProxyBadge(cfg.proxy);
     updateNonecapBadge(cfg.nonecap || {});
     renderAccounts();
+    connectSSE();
     await reloadAllAccounts();
+    if (lastLiveSnapshot) applyLiveSnapshot(lastLiveSnapshot, false);
     testProxyIp(true);
   } catch (err) {
     appendLog('Init error: ' + err.message, 'error');
     notify(err.message, 'error', 'Lỗi khởi tạo');
+    connectSSE();
   }
-  connectSSE();
 }
 
 function connectSSE() {
   const es = new EventSource('/api/events');
+  es.addEventListener('live-snapshot', (e) => {
+    applyLiveSnapshot(JSON.parse(e.data), true);
+  });
   es.addEventListener('log', (e) => {
     const d = JSON.parse(e.data);
     appendLog(d.message, d.type, d.timestamp);
@@ -1142,7 +1190,11 @@ function applyOrbUpdate(token, newBalance) {
     }, 4600);
   }
   updateHeaderTotals();
-  renderAccounts();
+  if (lastLiveSnapshot) {
+    applyLiveSnapshot(lastLiveSnapshot, false);
+  } else {
+    renderAccounts();
+  }
 }
 
 function copyAccountId(id) {
@@ -1399,7 +1451,11 @@ async function reloadAllAccounts() {
     }
   }
   updateHeaderTotals();
-  renderAccounts();
+  if (lastLiveSnapshot) {
+    applyLiveSnapshot(lastLiveSnapshot, false);
+  } else {
+    renderAccounts();
+  }
 }
 
 function renderStateBadge(q) {
