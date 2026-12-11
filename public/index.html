@@ -443,6 +443,110 @@ input::placeholder, textarea::placeholder { color: var(--text-3); }
   border-radius: 999px;
 }
 
+/* NONECAP KEY CARDS */
+.nc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+}
+.nc-key-card {
+  background: linear-gradient(105deg, rgba(16, 26, 45, 0.92), rgba(11, 18, 32, 0.88));
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 9px;
+  padding: 12px 14px;
+  transition: border-color 0.2s, box-shadow 0.2s;
+}
+.nc-key-card:hover {
+  border-color: rgba(0, 229, 255, 0.32);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
+}
+.nc-key-card.nc-active { border-left: 3px solid var(--green); }
+.nc-key-card.nc-exhausted { border-left: 3px solid var(--amber); }
+.nc-key-card.nc-invalid { border-left: 3px solid var(--red); }
+.nc-card-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+.nc-key-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.nc-index {
+  font-family: 'Share Tech Mono', monospace;
+  font-size: 11px;
+  color: var(--text-3);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  padding: 2px 7px;
+  border-radius: 5px;
+}
+.nc-key-code {
+  font-family: 'Share Tech Mono', monospace;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-1);
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid rgba(0, 229, 255, 0.24);
+  padding: 3px 9px;
+  border-radius: 6px;
+}
+.nc-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+.nc-metric {
+  background: rgba(15, 23, 42, 0.65);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 7px;
+  padding: 7px 10px;
+  min-width: 0;
+}
+.nc-metric-label {
+  font-family: 'Share Tech Mono', monospace;
+  font-size: 10px;
+  letter-spacing: 0.8px;
+  text-transform: uppercase;
+  color: var(--text-3);
+  margin-bottom: 3px;
+}
+.nc-metric-val {
+  font-family: 'Share Tech Mono', monospace;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+.nc-metric-val.credits { color: #fef3c7; }
+.nc-metric-val.email {
+  font-family: 'Outfit', system-ui, sans-serif;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--cyan);
+}
+.nc-error-bar {
+  margin-top: 9px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: rgba(244, 63, 94, 0.1);
+  border: 1px solid rgba(244, 63, 94, 0.35);
+  color: #fda4af;
+  font-size: 11.5px;
+  font-family: 'Share Tech Mono', monospace;
+}
+
 .table-scroll { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; }
 th, td {
@@ -1159,20 +1263,72 @@ function renderNonecapList() {
   if (!box) return;
   const keys = nonecapState.keys || [];
   if (!keys.length) {
+    box.className = 'muted';
     box.innerHTML = 'Chưa có key nào. Thêm key để bật tự động giải hCaptcha khi claim và đăng nhập.';
     return;
   }
+  box.className = 'nc-list';
   box.innerHTML = keys.map((k) => {
-    const statusColor = k.status === 'active' ? 'var(--green)' : k.status === 'exhausted' ? 'var(--amber)' : '#fda4af';
-    const bits = [`<code>${escapeHtml(k.maskedKey)}</code>`, `<span style="color:${statusColor}">${escapeHtml(k.status)}</span>`];
-    if (k.creditsBalance !== null && k.creditsBalance !== undefined) bits.push(`${k.creditsBalance} credits`);
-    if (k.planName) bits.push(escapeHtml(k.planName));
-    if (k.remainingToday !== null && k.remainingToday !== undefined) bits.push(`còn ${k.remainingToday} solve hôm nay`);
-    if (k.usedCount) bits.push(`đã dùng ${k.usedCount}`);
-    if (k.email) bits.push(escapeHtml(k.email));
-    return `<div class="row" style="justify-content:space-between; gap:10px; padding:5px 0; border-bottom:1px dashed rgba(255,255,255,.06);">
-      <span>${bits.join(' · ')}${k.lastError ? `<br><span style="color:#fda4af;font-size:11px">${escapeHtml(k.lastError)}</span>` : ''}</span>
-      <button class="btn btn-sm btn-red" onclick="deleteNonecapKey(${k.index})">Xóa</button>
+    const statusClass = k.status === 'active' ? 'nc-active' : k.status === 'exhausted' ? 'nc-exhausted' : 'nc-invalid';
+    const statusBadge =
+      k.status === 'active'
+        ? '<span class="badge badge-green">● ACTIVE</span>'
+        : k.status === 'exhausted'
+        ? '<span class="badge badge-amber">⚠ HẾT QUOTA</span>'
+        : '<span class="badge badge-red">✖ LỖI KEY</span>';
+    const planBadge = k.planName ? `<span class="badge badge-cyan">${escapeHtml(k.planName)}</span>` : '';
+    const creditsText =
+      k.creditsBalance !== null && k.creditsBalance !== undefined
+        ? `${Number(k.creditsBalance).toLocaleString()} credits`
+        : '—';
+    const usedText = `${Number(k.usedCount || 0).toLocaleString()} lượt`;
+    const dailyHtml =
+      k.remainingToday !== null && k.remainingToday !== undefined
+        ? `<div class="nc-metric">
+            <div class="nc-metric-label">Hôm nay</div>
+            <div class="nc-metric-val">${Number(k.remainingToday).toLocaleString()}${k.dailySolves ? ' / ' + Number(k.dailySolves).toLocaleString() : ''} lượt</div>
+          </div>`
+        : '';
+    const emailHtml = k.email
+      ? `<div class="nc-metric" style="grid-column: span 2;" title="${escapeHtml(k.email)}">
+          <div class="nc-metric-label">Tài khoản NoneCap</div>
+          <div class="nc-metric-val email">${escapeHtml(k.email)}</div>
+        </div>`
+      : '';
+    let updatedText = '—';
+    if (k.updatedAt) {
+      const dt = new Date(k.updatedAt);
+      if (!Number.isNaN(dt.getTime())) updatedText = dt.toLocaleTimeString('vi-VN');
+    }
+    const errHtml = k.lastError ? `<div class="nc-error-bar">⚠ ${escapeHtml(k.lastError)}</div>` : '';
+
+    return `<div class="nc-key-card ${statusClass}">
+      <div class="nc-card-top">
+        <div class="nc-key-left">
+          <span class="nc-index">#${k.index + 1}</span>
+          <span class="nc-key-code">${escapeHtml(k.maskedKey)}</span>
+          ${statusBadge}
+          ${planBadge}
+        </div>
+        <button class="btn btn-sm btn-red" onclick="deleteNonecapKey(${k.index})">Xóa</button>
+      </div>
+      <div class="nc-metrics">
+        <div class="nc-metric">
+          <div class="nc-metric-label">Số dư Credits</div>
+          <div class="nc-metric-val credits">${creditsText}</div>
+        </div>
+        <div class="nc-metric">
+          <div class="nc-metric-label">Đã giải</div>
+          <div class="nc-metric-val">${usedText}</div>
+        </div>
+        ${dailyHtml}
+        ${emailHtml}
+        <div class="nc-metric">
+          <div class="nc-metric-label">Cập nhật lúc</div>
+          <div class="nc-metric-val">${escapeHtml(updatedText)}</div>
+        </div>
+      </div>
+      ${errHtml}
     </div>`;
   }).join('');
 }
