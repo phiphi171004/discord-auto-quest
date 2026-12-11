@@ -541,7 +541,7 @@ const server = http.createServer(async (req, res) => {
 	const pathname = parsedUrl.pathname;
 
 	res.setHeader('Access-Control-Allow-Origin', '*');
-	res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+	res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, OPTIONS');
 	res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 
 	if (req.method === 'OPTIONS') {
@@ -550,15 +550,29 @@ const server = http.createServer(async (req, res) => {
 		return;
 	}
 
-	// Render health check endpoint (không cần auth)
-	if (req.method === 'GET' && pathname === '/health') {
+	// Render & UptimeRobot health / keep-alive endpoints (không cần auth, hỗ trợ cả GET và HEAD)
+	const isHealthRoute =
+		pathname === '/health' ||
+		pathname === '/heal' ||
+		pathname === '/api/health' ||
+		pathname === '/api/heal';
+	if (isHealthRoute && (req.method === 'GET' || req.method === 'HEAD')) {
+		res.setHeader('Cache-Control', 'no-store');
+		if (req.method === 'HEAD') {
+			res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+			res.end();
+			return;
+		}
 		const db = await checkDbHealth();
 		sendJson(res, 200, {
 			ok: true,
+			status: 'alive',
 			service: 'piupiu-quest-web',
+			isRunning,
 			db,
 			proxy: maskProxyUrl(getProxy()),
 			uptimeSec: Math.floor(process.uptime()),
+			timestamp: new Date().toISOString(),
 		});
 		return;
 	}
