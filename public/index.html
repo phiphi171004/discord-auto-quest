@@ -1159,7 +1159,7 @@ function renderAccounts() {
       : `<tr><td colspan="6" class="muted">${d?.error ? 'Lỗi tải tài khoản: ' + escapeHtml(d.error) : 'Không có nhiệm vụ đang chờ.'}</td></tr>`;
 
     const accActionBtn = isAccRunning
-      ? `<button class="btn btn-sm btn-cyan" disabled>● Đang chạy...</button>`
+      ? `<span class="badge badge-cyan">● ĐANG CHẠY</span><button class="btn btn-sm btn-red" onclick="stopAll()">■ Dừng</button>`
       : `<button class="btn btn-sm btn-green" ${globalRunning ? 'disabled' : ''} onclick="runForAccount('${encodeURIComponent(acc.token)}')">▶ Chạy acc này</button>`;
 
     return `<div class="account-box">
