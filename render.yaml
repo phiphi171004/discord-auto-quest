@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: piupiu-quest-web
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: WEB_PASS
+        sync: false
+      - key: PROXY
+        sync: false

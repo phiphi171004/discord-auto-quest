@@ -1,0 +1,754 @@
+import dns from 'node:dns';
+dns.setDefaultResultOrder('ipv4first');
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+
+// Tự động nạp file .env khi chạy local (không ghi đè env thật do Render cấp)
+(function loadDotEnv() {
+	try {
+		const envPath = path.resolve(process.cwd(), '.env');
+		if (!fs.existsSync(envPath)) return;
+		const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+		for (const rawLine of lines) {
+			const line = rawLine.trim();
+			if (!line || line.startsWith('#')) continue;
+			const eq = line.indexOf('=');
+			if (eq <= 0) continue;
+			const key = line.slice(0, eq).trim();
+			let val = line.slice(eq + 1).trim();
+			if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+				val = val.slice(1, -1);
+			}
+			if (key && !(key in process.env)) {
+				process.env[key] = val;
+			}
+		}
+	} catch {}
+})();
+import {
+	HieuTool,
+	TaskType,
+	Quest,
+	ClaimRewardOutcome,
+	setProxy,
+	getProxy,
+	maskProxyUrl,
+	fetchWithProxyTransport,
+	loginDiscordAccount,
+	sendDiscordMfaSms,
+	submitDiscordMfa,
+} from './engine';
+import {
+	initDb,
+	checkDbHealth,
+	isDbConfigured,
+	listAccounts,
+	upsertAccount,
+	deleteAccount,
+	getSetting,
+	setSetting,
+	closeDb,
+} from './db';
+
+const PORT = Number(process.env.PORT) || 3000;
+const HOST = '0.0.0.0';
+const WEB_PASS = (process.env.WEB_PASS || '').trim();
+const PUBLIC_INDEX_PATH = path.resolve(__dirname, '..', 'public', 'index.html');
+
+const runningSingleQuests = new Set<string>();
+const botPoolByToken = new Map<string, HieuTool>();
+let singleRunAborted = false;
+let isRunning = false;
+let sseClients: http.ServerResponse[] = [];
+
+function getOrCreateBot(token: string): HieuTool {
+	const key = token.trim();
+	let bot = botPoolByToken.get(key);
+	if (!bot) {
+		bot = new HieuTool(key);
+		botPoolByToken.set(key, bot);
+	}
+	return bot;
+}
+
+function sendSSE(event: string, data: unknown) {
+	const msg = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+	for (const client of sseClients) {
+		try {
+			client.write(msg);
+		} catch {}
+	}
+}
+
+function broadcastLog(message: string, type: 'info' | 'success' | 'warn' | 'error' = 'info') {
+	sendSSE('log', { message, type, timestamp: new Date().toLocaleTimeString() });
+}
+
+function readJsonBody(req: http.IncomingMessage): Promise<any> {
+	return new Promise((resolve, reject) => {
+		let body = '';
+		let size = 0;
+		const MAX_BYTES = 1024 * 1024;
+		req.on('data', (chunk: Buffer | string) => {
+			size += Buffer.byteLength(chunk);
+			if (size > MAX_BYTES) {
+				reject(new Error('Request body too large'));
+				req.destroy();
+				return;
+			}
+			body += chunk;
+		});
+		req.on('end', () => {
+			try {
+				resolve(body ? JSON.parse(body) : {});
+			} catch {
+				reject(new Error('Invalid JSON payload'));
+			}
+		});
+		req.on('error', reject);
+	});
+}
+
+function sendJson(res: http.ServerResponse, status: number, payload: unknown) {
+	res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+	res.end(JSON.stringify(payload));
+}
+
+function timingSafeEquals(a: string, b: string): boolean {
+	const bufA = Buffer.from(a);
+	const bufB = Buffer.from(b);
+	if (bufA.length !== bufB.length) return false;
+	return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function checkBasicAuth(req: http.IncomingMessage, res: http.ServerResponse): boolean {
+	if (!WEB_PASS) return true;
+	const header = req.headers.authorization || '';
+	if (!header.startsWith('Basic ')) {
+		res.writeHead(401, {
+			'WWW-Authenticate': 'Basic realm="PIU~PIU Quest Web"',
+			'Content-Type': 'text/plain; charset=utf-8',
+		});
+		res.end('Authentication required');
+		return false;
+	}
+	const decoded = Buffer.from(header.slice(6), 'base64').toString('utf8');
+	const sep = decoded.indexOf(':');
+	const pass = sep >= 0 ? decoded.slice(sep + 1) : decoded;
+	if (!timingSafeEquals(pass, WEB_PASS)) {
+		res.writeHead(401, {
+			'WWW-Authenticate': 'Basic realm="PIU~PIU Quest Web"',
+			'Content-Type': 'text/plain; charset=utf-8',
+		});
+		res.end('Invalid credentials');
+		return false;
+	}
+	return true;
+}
+
+async function fetchAccountDetails(token: string) {
+	if (!token) throw new Error('No Token provided');
+	const bot = new HieuTool(token);
+	const user = (await bot.rest.get('/users/@me')) as any;
+	let balance = 0;
+	try {
+		const bal = await bot.getBalance();
+		balance = bal.balance;
+	} catch {}
+
+	let quests: any[] = [];
+	let claimableQuests: any[] = [];
+	try {
+		const store = await bot.loadQuests();
+		const mapQuest = (q: Quest) => ({
+			id: q.id,
+			name: q.name,
+			taskType: q.detectTaskType(),
+			reward: q.getRewardLabel(),
+			target: q.getTarget(),
+			progress: q.getProgress(),
+			remaining: q.getRemaining(),
+			isCompleted: q.isCompleted(),
+			isClaimed: q.isClaimed(),
+			isEnrolled: q.isEnrolled(),
+			isExpired: q.isExpired(),
+		});
+		quests = store.pending().map(mapQuest);
+		claimableQuests = store.claimable().map(mapQuest);
+	} catch (err: any) {
+		console.error('Error loading quests for account:', err?.message || err);
+	}
+
+	return {
+		user: {
+			username: user.username,
+			id: user.id,
+			global_name: user.global_name,
+			avatar: user.avatar,
+		},
+		balance,
+		quests,
+		claimableQuests,
+	};
+}
+
+async function verifyAndAddTokens(tokens: string[], label?: string, verify: boolean = true) {
+	const existing = await listAccounts();
+	const existingSet = new Set(existing.map((a) => a.token));
+	const results: { token: string; success: boolean; error?: string; username?: string }[] = [];
+
+	for (const rawToken of tokens) {
+		const trimmed = rawToken.trim();
+		if (!trimmed) continue;
+
+		if (existingSet.has(trimmed)) {
+			results.push({ token: trimmed, success: true, username: 'Already exists' });
+			continue;
+		}
+
+		if (!verify) {
+			const newLabel = label || `Account #${existingSet.size + 1}`;
+			await upsertAccount(trimmed, newLabel);
+			existingSet.add(trimmed);
+			results.push({ token: trimmed, success: true, username: newLabel });
+			continue;
+		}
+
+		try {
+			const bot = new HieuTool(trimmed);
+			const user = (await bot.rest.get('/users/@me')) as any;
+			const newLabel = label || user.global_name || user.username || `Account #${existingSet.size + 1}`;
+			await upsertAccount(trimmed, newLabel);
+			existingSet.add(trimmed);
+			results.push({ token: trimmed, success: true, username: user.username });
+		} catch (err: any) {
+			results.push({ token: trimmed, success: false, error: err?.message || 'Invalid token' });
+		}
+		await new Promise((r) => setTimeout(r, 400));
+	}
+
+	const accounts = await listAccounts();
+	return { accounts, results };
+}
+
+function reportClaimOutcome(q: Quest, token: string, outcome: ClaimRewardOutcome | null, index?: number) {
+	if (!outcome) {
+		broadcastLog(`✔ Completed: ${q.name}`, 'info');
+		sendSSE('quest-state', { questId: q.id, index, state: 'done', token });
+		return;
+	}
+	if (outcome.ok) {
+		broadcastLog(`★ Completed & Claimed: ${q.name}`, 'success');
+		sendSSE('quest-state', { questId: q.id, index, state: 'claimed', token });
+	} else if (outcome.status === 'captcha_required') {
+		broadcastLog(`⚠ ${q.name}: Discord yêu cầu CAPTCHA — vui lòng nhận quà thủ công trong ứng dụng Discord.`, 'warn');
+		sendSSE('quest-state', { questId: q.id, index, state: 'captcha_required', token });
+	} else if (!q.isCompleted()) {
+		broadcastLog(`✖ Chưa hoàn thành ${q.name}: ${outcome.error || 'Unknown error'}`, 'error');
+		sendSSE('quest-state', { questId: q.id, index, state: 'failed', token });
+	} else {
+		broadcastLog(`⚠ Đã xong ${q.name} nhưng chưa nhận được quà (${outcome.status}): ${outcome.error || 'Unknown error'}`, 'warn');
+		sendSSE('quest-state', { questId: q.id, index, state: 'claim_failed', token });
+	}
+}
+
+async function runFarmingForToken(token: string, mode: 'sequential' | 'parallel', targetQuestId?: string) {
+	const bot = new HieuTool(token);
+	try {
+		const user = (await bot.rest.get('/users/@me')) as any;
+		broadcastLog(`Connected as ${user.username} (ID: ${user.id})`, 'success');
+		if (!user.verified) {
+			broadcastLog(`⚠ Tài khoản ${user.username} chưa xác minh email.`, 'warn');
+		}
+
+		let initialOrbs = 0;
+		try {
+			const bal = await bot.getBalance();
+			initialOrbs = bal.balance;
+			sendSSE('orb-update', { balance: initialOrbs, token });
+		} catch {}
+
+		const store = await bot.loadQuests();
+
+		if (!targetQuestId) {
+			const claimable = store.claimable();
+			if (claimable.length > 0) {
+				broadcastLog(`Found ${claimable.length} completed unclaimed quest(s)...`, 'info');
+				for (const cq of claimable) {
+					if (!isRunning) break;
+					sendSSE('quest-state', { questId: cq.id, state: 'claiming', token });
+					const outcome = await store.grabReward(cq.id);
+					reportClaimOutcome(cq, token, outcome);
+				}
+			}
+		}
+
+		let pending = store.pending();
+		if (pending.length === 0) {
+			pending = store
+				.all()
+				.filter(
+					(q) =>
+						!q.isClaimed() &&
+						!q.isExpired() &&
+						q.detectTaskType() !== TaskType.PLAY_ACTIVITY &&
+						(q.isCompleted() || q.detectTaskType() !== null)
+				);
+		}
+		if (targetQuestId) {
+			pending = store.all().filter((q) => q.id === targetQuestId && !q.isClaimed());
+		}
+
+		broadcastLog(`Found ${pending.length} pending quests for ${user.username}`, 'info');
+		if (pending.length === 0) return;
+
+		const liveQuests = pending.map((q, idx) => ({
+			id: q.id,
+			name: q.name,
+			reward: q.getRewardLabel(),
+			target: q.getTarget(),
+			remaining: q.getRemaining(),
+			taskType: q.detectTaskType(),
+			state: mode === 'parallel' || idx === 0 ? 'working' : 'waiting',
+		}));
+		sendSSE('quests-start', { quests: liveQuests, mode, token });
+
+		const runOne = async (q: Quest, i: number) => {
+			sendSSE('quest-state', { questId: q.id, index: i, state: 'working', token });
+			const claimOutcome = await store.execute(
+				q,
+				(progress, target) => {
+					sendSSE('quest-progress', {
+						questId: q.id,
+						index: i,
+						progress,
+						target,
+						remaining: Math.max(0, target - progress),
+						token,
+					});
+				},
+				(retryAfter, message) => {
+					broadcastLog(`⚠ [RATE LIMIT] ${message}`, 'warn');
+					sendSSE('rate-limit', { questId: q.id, index: i, retryAfter, message, token });
+				},
+				() => !isRunning,
+				() => {
+					broadcastLog(`⏳ Đang nhận quà: ${q.name}...`, 'info');
+					sendSSE('quest-state', { questId: q.id, index: i, state: 'claiming', token });
+				}
+			);
+			reportClaimOutcome(q, token, claimOutcome, i);
+		};
+
+		if (mode === 'sequential') {
+			for (let i = 0; i < pending.length; i++) {
+				if (!isRunning) break;
+				try {
+					await runOne(pending[i], i);
+				} catch (err: any) {
+					broadcastLog(`✖ Failed ${pending[i].name}: ${err?.message || 'Error'}`, 'error');
+					sendSSE('quest-state', { questId: pending[i].id, index: i, state: 'failed', token });
+				}
+			}
+		} else {
+			await Promise.allSettled(
+				pending.map((q, i) =>
+					runOne(q, i).catch((err: any) => {
+						broadcastLog(`✖ Failed ${q.name}: ${err?.message || 'Error'}`, 'error');
+						sendSSE('quest-state', { questId: q.id, index: i, state: 'failed', token });
+					})
+				)
+			);
+		}
+
+		try {
+			const finalBal = await bot.getBalance();
+			const gained = finalBal.balance - initialOrbs;
+			broadcastLog(`🎉 Done for ${user.username}! Orbs: ${finalBal.balance} (+${gained})`, 'success');
+			sendSSE('orb-update', { balance: finalBal.balance, gained, token });
+		} catch {}
+	} catch (err: any) {
+		broadcastLog(`Execution error: ${err?.message || err}`, 'error');
+		throw err;
+	}
+}
+
+async function runSingleQuest(token: string, questId: string) {
+	const runKey = `${token.trim()}:${questId}`;
+	if (runningSingleQuests.has(runKey)) {
+		throw new Error('Quest is already running!');
+	}
+	runningSingleQuests.add(runKey);
+	singleRunAborted = false;
+	const bot = getOrCreateBot(token);
+
+	try {
+		const store = await bot.loadQuests();
+		const q = store.find(questId);
+		if (!q || q.isClaimed()) {
+			broadcastLog(`⚠ Quest ${questId} không tồn tại hoặc đã claim!`, 'warn');
+			return;
+		}
+		broadcastLog(`🚀 Bắt đầu chạy quest lẻ: ${q.name}...`, 'info');
+		sendSSE('quest-state', { questId: q.id, state: 'working', token });
+
+		const outcome = await store.execute(
+			q,
+			(progress, target) => {
+				sendSSE('quest-progress', {
+					questId: q.id,
+					progress,
+					target,
+					remaining: Math.max(0, target - progress),
+					token,
+				});
+			},
+			(retryAfter, message) => {
+				broadcastLog(`⚠ [RATE LIMIT] ${message}`, 'warn');
+				sendSSE('rate-limit', { questId: q.id, retryAfter, message, token });
+			},
+			() => singleRunAborted,
+			() => {
+				broadcastLog(`⏳ Đang nhận quà: ${q.name}...`, 'info');
+				sendSSE('quest-state', { questId: q.id, state: 'claiming', token });
+			}
+		);
+		reportClaimOutcome(q, token, outcome);
+
+		try {
+			const bal = await bot.getBalance();
+			sendSSE('orb-update', { balance: bal.balance, token });
+		} catch {}
+	} catch (err: any) {
+		broadcastLog(`✖ Lỗi chạy quest ${questId}: ${err?.message || err}`, 'error');
+		sendSSE('quest-state', { questId, state: 'failed', token });
+	} finally {
+		runningSingleQuests.delete(runKey);
+		if (!isRunning && runningSingleQuests.size === 0) {
+			sendSSE('status', { isRunning: false });
+		}
+	}
+}
+
+async function runFarmingAll(mode: 'sequential' | 'parallel', targetToken?: string, targetQuestId?: string) {
+	if (isRunning) throw new Error('Farming is already running!');
+	isRunning = true;
+
+	const accounts = await listAccounts();
+	if (accounts.length === 0) {
+		broadcastLog('⚠ Chưa có tài khoản nào trong Supabase!', 'warn');
+		isRunning = false;
+		sendSSE('status', { isRunning: false });
+		return;
+	}
+
+	const filtered = targetToken ? accounts.filter((a) => a.token === targetToken) : accounts;
+	if (filtered.length === 0) {
+		broadcastLog('⚠ Không tìm thấy tài khoản đích!', 'warn');
+		isRunning = false;
+		sendSSE('status', { isRunning: false });
+		return;
+	}
+
+	broadcastLog(`🚀 Bắt đầu chạy ${filtered.length} tài khoản ở chế độ [${mode.toUpperCase()}]...`, 'info');
+	try {
+		for (let i = 0; i < filtered.length; i++) {
+			if (!isRunning) break;
+			const acc = filtered[i];
+			broadcastLog(`>>> Account [${i + 1}/${filtered.length}]: ${acc.label} <<<`, 'info');
+			try {
+				await runFarmingForToken(acc.token, mode, targetQuestId);
+			} catch (err: any) {
+				broadcastLog(`Error processing account ${acc.label}: ${err?.message || err}`, 'error');
+			}
+		}
+	} finally {
+		isRunning = false;
+		broadcastLog('✨ Hoàn tất phiên chạy.', 'success');
+		sendSSE('status', { isRunning: false });
+	}
+}
+
+const server = http.createServer(async (req, res) => {
+	const parsedUrl = new URL(req.url || '/', `http://localhost:${PORT}`);
+	const pathname = parsedUrl.pathname;
+
+	res.setHeader('Access-Control-Allow-Origin', '*');
+	res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+	res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+
+	if (req.method === 'OPTIONS') {
+		res.writeHead(204);
+		res.end();
+		return;
+	}
+
+	// Render health check endpoint (không cần auth)
+	if (req.method === 'GET' && pathname === '/health') {
+		const db = await checkDbHealth();
+		sendJson(res, 200, {
+			ok: true,
+			service: 'piupiu-quest-web',
+			db,
+			proxy: maskProxyUrl(getProxy()),
+			uptimeSec: Math.floor(process.uptime()),
+		});
+		return;
+	}
+
+	if (!checkBasicAuth(req, res)) return;
+
+	if (pathname === '/api/events') {
+		res.writeHead(200, {
+			'Content-Type': 'text/event-stream',
+			'Cache-Control': 'no-cache',
+			Connection: 'keep-alive',
+			'X-Accel-Buffering': 'no',
+		});
+		res.write(`data: ${JSON.stringify({ type: 'connected' })}\n\n`);
+		sseClients.push(res);
+		const heartbeat = setInterval(() => {
+			try {
+				res.write(': ping\n\n');
+			} catch {}
+		}, 25_000);
+		req.on('close', () => {
+			clearInterval(heartbeat);
+			sseClients = sseClients.filter((c) => c !== res);
+		});
+		return;
+	}
+
+	try {
+		if (req.method === 'GET' && pathname === '/api/config') {
+			const accounts = await listAccounts();
+			sendJson(res, 200, {
+				isRunning,
+				accounts,
+				proxy: getProxy(),
+				dbConfigured: isDbConfigured(),
+			});
+			return;
+		}
+
+		if (req.method === 'POST' && pathname === '/api/proxy') {
+			const { proxy } = await readJsonBody(req);
+			const applied = setProxy(proxy);
+			await setSetting('proxy', applied);
+			sendSSE('proxy-update', { proxy: applied });
+			sendJson(res, 200, { success: true, proxy: applied });
+			return;
+		}
+
+		if (req.method === 'GET' && pathname === '/api/proxy/ip') {
+			try {
+				const resIp = await fetchWithProxyTransport(
+					'https://api.ipify.org?format=json',
+					{ method: 'GET', signal: AbortSignal.timeout(8000) } as any,
+					getProxy()
+				);
+				const data = (await resIp.json()) as { ip?: string };
+				sendJson(res, 200, { success: true, ip: data?.ip || null, proxy: getProxy() });
+			} catch (err: any) {
+				sendJson(res, 200, { success: false, error: err?.message || 'Proxy connection failed', proxy: getProxy() });
+			}
+			return;
+		}
+
+		if (req.method === 'POST' && pathname === '/api/auth/login') {
+			const { login, password, label } = await readJsonBody(req);
+			if (!login || !password) throw new Error('Vui lòng nhập đầy đủ Email/SĐT và Mật khẩu');
+			const resLogin = await loginDiscordAccount(String(login), String(password));
+			if (resLogin.ok && resLogin.token) {
+				const { accounts, results } = await verifyAndAddTokens([resLogin.token], label, true);
+				sendJson(res, 200, { success: true, token: resLogin.token, accounts, results });
+				return;
+			}
+			if (resLogin.status === 'mfa_required') {
+				sendJson(res, 200, {
+					success: false,
+					mfaRequired: true,
+					ticket: resLogin.ticket,
+					totp: resLogin.totp,
+					sms: resLogin.sms,
+					backup: resLogin.backup,
+					loginInstanceId: resLogin.loginInstanceId,
+				});
+				return;
+			}
+			sendJson(res, 400, {
+				success: false,
+				status: resLogin.status,
+				error: resLogin.error || 'Đăng nhập thất bại',
+			});
+			return;
+		}
+
+		if (req.method === 'POST' && pathname === '/api/auth/mfa/sms/send') {
+			const { ticket } = await readJsonBody(req);
+			if (!ticket) throw new Error('Thiếu ticket 2FA');
+			const resSms = await sendDiscordMfaSms(String(ticket));
+			if (resSms.ok) {
+				sendJson(res, 200, { success: true, phone: resSms.phone || null });
+				return;
+			}
+			sendJson(res, 400, { success: false, error: resSms.error || 'Không gửi được SMS' });
+			return;
+		}
+
+		if (req.method === 'POST' && pathname === '/api/auth/mfa') {
+			const { code, ticket, mfaType, loginInstanceId, label } = await readJsonBody(req);
+			if (!code || !ticket) throw new Error('Thiếu mã 2FA hoặc ticket');
+			const resMfa = await submitDiscordMfa({
+				code: String(code),
+				ticket: String(ticket),
+				mfaType: mfaType || 'totp',
+				loginInstanceId: loginInstanceId ?? null,
+			});
+			if (resMfa.ok && resMfa.token) {
+				const { accounts, results } = await verifyAndAddTokens([resMfa.token], label, true);
+				sendJson(res, 200, { success: true, token: resMfa.token, accounts, results });
+				return;
+			}
+			sendJson(res, 400, { success: false, error: resMfa.error || 'Mã 2FA không đúng' });
+			return;
+		}
+
+		if (req.method === 'GET' && pathname === '/api/accounts') {
+			const accounts = await listAccounts();
+			sendJson(res, 200, { success: true, accounts });
+			return;
+		}
+
+		if (req.method === 'POST' && pathname === '/api/accounts/add') {
+			const { token, label, verify } = await readJsonBody(req);
+			if (!token) throw new Error('Token is required');
+			const tokenList = Array.isArray(token)
+				? token.map((t) => String(t).trim()).filter(Boolean)
+				: String(token)
+						.split(/[\n\r,;\s]+/)
+						.map((t) => t.trim())
+						.filter(Boolean);
+			if (tokenList.length === 0) throw new Error('No valid tokens found in input');
+			const { accounts, results } = await verifyAndAddTokens(tokenList, label, verify !== false);
+			sendJson(res, 200, { success: true, accounts, results });
+			return;
+		}
+
+		if (req.method === 'POST' && pathname === '/api/accounts/delete') {
+			const { token } = await readJsonBody(req);
+			if (!token) throw new Error('Token is required');
+			await deleteAccount(String(token));
+			botPoolByToken.delete(String(token).trim());
+			const accounts = await listAccounts();
+			sendJson(res, 200, { success: true, accounts });
+			return;
+		}
+
+		if (req.method === 'POST' && pathname === '/api/account-info') {
+			const { token } = await readJsonBody(req);
+			const data = await fetchAccountDetails(String(token || ''));
+			sendJson(res, 200, { success: true, data });
+			return;
+		}
+
+		if (req.method === 'POST' && pathname === '/api/claim-quest') {
+			const { token, questId } = await readJsonBody(req);
+			if (!token || !questId) throw new Error('token and questId are required');
+			const bot = new HieuTool(String(token));
+			const store = await bot.loadQuests();
+			const quest = store.find(String(questId));
+			if (!quest) throw new Error(`Quest ${questId} not found`);
+			const outcome = await store.grabReward(String(questId));
+			sendJson(res, 200, { success: outcome.ok, outcome });
+			return;
+		}
+
+		if (req.method === 'POST' && pathname === '/api/run') {
+			const { mode, targetToken, targetQuestId } = await readJsonBody(req);
+			if (targetQuestId) {
+				const tokenToUse = String(targetToken || '').trim();
+				if (!tokenToUse) throw new Error('Token is required');
+				const runKey = `${tokenToUse}:${targetQuestId}`;
+				if (runningSingleQuests.has(runKey)) {
+					sendJson(res, 409, { success: false, error: 'Nhiệm vụ này đang chạy rồi!' });
+					return;
+				}
+				runSingleQuest(tokenToUse, String(targetQuestId)).catch((err) =>
+					console.error('[runSingleQuest Error]:', err?.message || err)
+				);
+				sendJson(res, 200, { success: true, message: 'Single quest started' });
+				return;
+			}
+			if (isRunning) {
+				sendJson(res, 409, { success: false, error: 'Farming is already running!' });
+				return;
+			}
+			runFarmingAll(mode === 'sequential' ? 'sequential' : 'parallel', targetToken, targetQuestId).catch((err) =>
+				console.error('[runFarmingAll Error]:', err?.message || err)
+			);
+			sendJson(res, 200, { success: true, message: 'Farming started' });
+			return;
+		}
+
+		if (req.method === 'POST' && pathname === '/api/stop') {
+			isRunning = false;
+			singleRunAborted = true;
+			broadcastLog('⛔ Farming stopped by user', 'warn');
+			sendSSE('status', { isRunning: false });
+			sendJson(res, 200, { success: true });
+			return;
+		}
+
+		if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
+			fs.readFile(PUBLIC_INDEX_PATH, (err, content) => {
+				if (err) {
+					res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+					res.end('Error loading public/index.html');
+					return;
+				}
+				res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+				res.end(content);
+			});
+			return;
+		}
+
+		res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+		res.end('Not Found');
+	} catch (err: any) {
+		sendJson(res, 400, { success: false, error: err?.message || 'Request failed' });
+	}
+});
+
+async function bootstrap() {
+	try {
+		await initDb();
+		const savedProxy = await getSetting('proxy');
+		if (savedProxy) {
+			setProxy(savedProxy);
+			console.log(`[Proxy] Loaded global proxy from Supabase: ${maskProxyUrl(savedProxy)}`);
+		} else if (process.env.PROXY || getProxy()) {
+			const applied = setProxy(process.env.PROXY || getProxy());
+			console.log(`[Proxy] Using env PROXY: ${maskProxyUrl(applied)}`);
+		}
+	} catch (err: any) {
+		console.error('[Bootstrap DB Warning]:', err?.message || err);
+	}
+
+	server.listen(PORT, HOST, () => {
+		console.log(`🌐 PIU~PIU Web Server listening on http://${HOST}:${PORT}`);
+	});
+}
+
+const shutdown = async () => {
+	console.log('\nShutting down gracefully...');
+	server.close();
+	await closeDb();
+	process.exit(0);
+};
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
+
+bootstrap();

@@ -1,0 +1,1137 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PIU~PIU Cloud — Discord Quest Web</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=Inter:wght@400;500;600;700&family=Orbitron:wght@600;800&display=swap" rel="stylesheet">
+<style>
+:root {
+  --bg-0: #04070f;
+  --bg-1: #09101e;
+  --bg-2: rgba(13, 21, 36, 0.78);
+  --bg-3: rgba(19, 30, 50, 0.88);
+  --bg-4: #1a2845;
+  --cyan: #00e5ff;
+  --cyan-dim: #0097aa;
+  --violet: #8b5cf6;
+  --pink: #ec4899;
+  --green: #00ff9d;
+  --amber: #fbbf24;
+  --red: #f43f5e;
+  --text-1: #f1f5f9;
+  --text-2: #94a3b8;
+  --text-3: #64748b;
+  --border: rgba(0, 229, 255, 0.16);
+  --border-bright: rgba(0, 229, 255, 0.45);
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html { scroll-behavior: smooth; }
+
+body {
+  font-family: 'Inter', sans-serif;
+  background: var(--bg-0);
+  color: var(--text-1);
+  min-height: 100vh;
+  overflow-x: hidden;
+  position: relative;
+}
+
+/* AMBIENT CYBER GRID & GLOW ORBS */
+body::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  background-image:
+    linear-gradient(rgba(0, 229, 255, 0.035) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(0, 229, 255, 0.035) 1px, transparent 1px);
+  background-size: 44px 44px;
+  mask-image: radial-gradient(circle at 50% 20%, black 40%, transparent 90%);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.ambient-orb {
+  position: fixed;
+  border-radius: 50%;
+  filter: blur(90px);
+  opacity: 0.22;
+  pointer-events: none;
+  z-index: 0;
+  animation: floatOrb 16s ease-in-out infinite alternate;
+}
+.orb-1 {
+  width: 420px; height: 420px;
+  background: radial-gradient(circle, var(--cyan), transparent 70%);
+  top: -120px; left: -100px;
+}
+.orb-2 {
+  width: 460px; height: 460px;
+  background: radial-gradient(circle, var(--violet), transparent 70%);
+  bottom: -140px; right: -120px;
+  animation-delay: -7s;
+}
+@keyframes floatOrb {
+  0% { transform: translate(0, 0) scale(1); }
+  100% { transform: translate(40px, 30px) scale(1.12); }
+}
+
+/* HEADER */
+header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 26px;
+  background: rgba(7, 12, 22, 0.82);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border-bottom: 1px solid var(--border);
+  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.45);
+  position: sticky;
+  top: 0;
+  z-index: 50;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.logo {
+  font-family: 'Orbitron', monospace;
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: 2.5px;
+  background: linear-gradient(90deg, var(--cyan), #a78bfa);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  filter: drop-shadow(0 0 12px rgba(0, 229, 255, 0.35));
+}
+.live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: 'Share Tech Mono', monospace;
+  font-size: 11px;
+  color: var(--green);
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(0, 255, 157, 0.08);
+  border: 1px solid rgba(0, 255, 157, 0.3);
+}
+.live-dot {
+  width: 7px; height: 7px;
+  border-radius: 50%;
+  background: var(--green);
+  box-shadow: 0 0 8px var(--green);
+  animation: pulseDot 1.8s ease-in-out infinite;
+}
+@keyframes pulseDot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.4; transform: scale(0.8); }
+}
+
+.stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-family: 'Share Tech Mono', monospace;
+  font-size: 12px;
+}
+.stat-chip {
+  background: rgba(15, 25, 45, 0.75);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 10px;
+  color: var(--text-2);
+  transition: border-color 0.2s, transform 0.2s;
+}
+.stat-chip:hover { border-color: var(--border-bright); transform: translateY(-1px); }
+.stat-chip strong { color: var(--cyan); margin-left: 4px; }
+
+/* MAIN */
+main {
+  position: relative;
+  z-index: 1;
+  max-width: 1260px;
+  margin: 0 auto;
+  padding: 20px 22px 56px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+/* GLASS CARDS */
+.card {
+  background: var(--bg-2);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 18px 20px;
+  position: relative;
+  overflow: hidden;
+  transition: border-color 0.25s ease, box-shadow 0.25s ease, transform 0.25s ease;
+  animation: fadeSlideUp 0.35s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.card::before {
+  content: '';
+  position: absolute;
+  top: 0; left: 0; right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--cyan), var(--violet), transparent);
+  opacity: 0.55;
+}
+.card:hover {
+  border-color: rgba(0, 229, 255, 0.32);
+  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.4), 0 0 20px rgba(0, 229, 255, 0.06);
+}
+@keyframes fadeSlideUp {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.card-title {
+  font-family: 'Orbitron', monospace;
+  font-size: 11px;
+  letter-spacing: 2px;
+  text-transform: uppercase;
+  color: var(--cyan);
+  margin-bottom: 14px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.grow { flex: 1; min-width: 220px; }
+
+/* INPUTS */
+input, textarea, select {
+  background: rgba(9, 16, 30, 0.9);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-radius: 6px;
+  color: var(--text-1);
+  padding: 10px 13px;
+  font-family: 'Share Tech Mono', monospace;
+  font-size: 13px;
+  outline: none;
+  width: 100%;
+  transition: border-color 0.2s, box-shadow 0.2s, background 0.2s;
+}
+input:focus, textarea:focus, select:focus {
+  border-color: var(--cyan);
+  box-shadow: 0 0 0 3px rgba(0, 229, 255, 0.14);
+  background: rgba(12, 22, 40, 0.98);
+}
+input::placeholder, textarea::placeholder { color: var(--text-3); }
+
+/* BUTTONS */
+.btn {
+  font-family: 'Inter', sans-serif;
+  font-weight: 700;
+  font-size: 12px;
+  letter-spacing: 0.7px;
+  text-transform: uppercase;
+  padding: 9px 15px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-1);
+  cursor: pointer;
+  position: relative;
+  overflow: hidden;
+  transition: transform 0.15s ease, box-shadow 0.2s ease, border-color 0.2s ease, background 0.2s ease;
+}
+.btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+  filter: brightness(1.12);
+}
+.btn:active:not(:disabled) { transform: translateY(0) scale(0.97); }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.btn-cyan { color: var(--cyan); border-color: rgba(0,229,255,0.45); background: rgba(0,229,255,0.1); }
+.btn-cyan:hover:not(:disabled) { box-shadow: 0 0 18px rgba(0,229,255,0.3); border-color: var(--cyan); }
+.btn-green { color: var(--green); border-color: rgba(0,255,157,0.45); background: rgba(0,255,157,0.1); }
+.btn-green:hover:not(:disabled) { box-shadow: 0 0 18px rgba(0,255,157,0.28); border-color: var(--green); }
+.btn-violet { color: #c4b5fd; border-color: rgba(139,92,246,0.5); background: rgba(139,92,246,0.14); }
+.btn-violet:hover:not(:disabled) { box-shadow: 0 0 18px rgba(139,92,246,0.35); border-color: var(--violet); }
+.btn-red { color: #fda4af; border-color: rgba(244,63,94,0.45); background: rgba(244,63,94,0.1); }
+.btn-red:hover:not(:disabled) { box-shadow: 0 0 18px rgba(244,63,94,0.3); border-color: var(--red); }
+.btn-amber { color: var(--amber); border-color: rgba(251,191,36,0.45); background: rgba(251,191,36,0.1); }
+.btn-amber:hover:not(:disabled) { box-shadow: 0 0 18px rgba(251,191,36,0.25); border-color: var(--amber); }
+.btn-sm { padding: 5px 10px; font-size: 11px; border-radius: 5px; }
+
+/* BADGES */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: 'Share Tech Mono', monospace;
+  font-size: 11px;
+  padding: 4px 9px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: rgba(15, 23, 42, 0.7);
+}
+.badge-green { color: var(--green); border-color: rgba(0,255,157,0.4); background: rgba(0,255,157,0.09); }
+.badge-amber { color: var(--amber); border-color: rgba(251,191,36,0.4); background: rgba(251,191,36,0.09); }
+.badge-red { color: #fda4af; border-color: rgba(244,63,94,0.45); background: rgba(244,63,94,0.1); }
+.badge-cyan { color: var(--cyan); border-color: rgba(0,229,255,0.45); background: rgba(0,229,255,0.1); }
+
+/* ACCOUNTS & TABLES */
+.account-box {
+  background: var(--bg-2);
+  backdrop-filter: blur(12px);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  margin-bottom: 14px;
+  overflow: hidden;
+  transition: border-color 0.25s, box-shadow 0.25s;
+  animation: fadeSlideUp 0.35s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.account-box:hover {
+  border-color: rgba(0, 229, 255, 0.34);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.38);
+}
+.account-header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 13px 18px;
+  background: linear-gradient(90deg, rgba(19, 30, 50, 0.95), rgba(13, 21, 36, 0.85));
+  border-bottom: 1px solid var(--border);
+}
+.account-name { font-weight: 700; font-size: 14px; color: var(--text-1); }
+.account-meta { font-family: 'Share Tech Mono', monospace; font-size: 11px; color: var(--text-2); margin-top: 2px; }
+
+.table-scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th, td {
+  text-align: left;
+  padding: 10px 14px;
+  font-size: 13px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+th {
+  font-family: 'Share Tech Mono', monospace;
+  font-size: 11px;
+  color: var(--text-3);
+  text-transform: uppercase;
+  letter-spacing: 1px;
+}
+tbody tr { transition: background 0.15s ease; }
+tbody tr:hover { background: rgba(0, 229, 255, 0.045); }
+tbody tr:last-child td { border-bottom: none; }
+
+/* PROGRESS BAR WITH SHIMMER */
+.progress-wrap { min-width: 155px; }
+.progress-bar {
+  height: 7px;
+  background: var(--bg-4);
+  border-radius: 999px;
+  overflow: hidden;
+  margin-top: 5px;
+  position: relative;
+}
+.progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--cyan-dim), var(--cyan), #7dd3fc);
+  box-shadow: 0 0 10px rgba(0, 229, 255, 0.55);
+  transition: width 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+  position: relative;
+  overflow: hidden;
+}
+.progress-fill::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255,255,255,0.38), transparent);
+  transform: translateX(-100%);
+  animation: shimmer 1.8s infinite;
+}
+.progress-fill.done {
+  background: linear-gradient(90deg, #00b861, var(--green));
+  box-shadow: 0 0 10px rgba(0, 255, 157, 0.45);
+}
+.progress-fill.done::after { display: none; }
+@keyframes shimmer {
+  100% { transform: translateX(100%); }
+}
+
+/* CONSOLE */
+.logs {
+  background: rgba(2, 5, 12, 0.92);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 12px 14px;
+  height: 210px;
+  overflow-y: auto;
+  font-family: 'Share Tech Mono', monospace;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.log-info { color: var(--text-2); }
+.log-success { color: var(--green); }
+.log-warn { color: var(--amber); }
+.log-error { color: #fda4af; }
+
+/* MODALS */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(2, 6, 15, 0.76);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 120;
+  padding: 16px;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.2s ease, visibility 0.2s ease;
+}
+.modal-backdrop.open {
+  opacity: 1;
+  visibility: visible;
+}
+.modal {
+  width: 100%;
+  max-width: 480px;
+  background: rgba(13, 21, 36, 0.96);
+  border: 1px solid var(--border-bright);
+  border-radius: 12px;
+  padding: 20px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65), 0 0 30px rgba(0, 229, 255, 0.12);
+  transform: translateY(14px) scale(0.96);
+  transition: transform 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.modal-backdrop.open .modal {
+  transform: translateY(0) scale(1);
+}
+
+/* MODERN STACKED NOTIFICATIONS (TOASTS) */
+#notify-stack {
+  position: fixed;
+  top: 20px;
+  right: 20px;
+  z-index: 300;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(370px, calc(100vw - 32px));
+  pointer-events: none;
+}
+.notify-item {
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 12px 14px 14px;
+  border-radius: 10px;
+  background: rgba(11, 19, 34, 0.94);
+  backdrop-filter: blur(14px);
+  border: 1px solid var(--border);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  position: relative;
+  overflow: hidden;
+  cursor: pointer;
+  animation: toastIn 0.28s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+.notify-item.leaving {
+  animation: toastOut 0.22s ease forwards;
+}
+@keyframes toastIn {
+  from { opacity: 0; transform: translateX(28px) scale(0.96); }
+  to { opacity: 1; transform: translateX(0) scale(1); }
+}
+@keyframes toastOut {
+  to { opacity: 0; transform: translateX(28px) scale(0.95); }
+}
+.notify-icon {
+  width: 24px; height: 24px;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 800;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+.notify-body { flex: 1; min-width: 0; }
+.notify-title { font-size: 12px; font-weight: 700; letter-spacing: 0.4px; margin-bottom: 2px; }
+.notify-msg { font-size: 12.5px; color: var(--text-2); line-height: 1.4; word-break: break-word; }
+.notify-close {
+  background: none;
+  border: none;
+  color: var(--text-3);
+  font-size: 15px;
+  cursor: pointer;
+  padding: 0 2px;
+  line-height: 1;
+}
+.notify-close:hover { color: var(--text-1); }
+.notify-timer {
+  position: absolute;
+  left: 0; bottom: 0;
+  height: 3px;
+  width: 100%;
+  transform-origin: left;
+  animation: shrinkBar var(--dur, 4200ms) linear forwards;
+}
+@keyframes shrinkBar {
+  from { transform: scaleX(1); }
+  to { transform: scaleX(0); }
+}
+.notify-success { border-color: rgba(0, 255, 157, 0.42); }
+.notify-success .notify-icon { background: rgba(0, 255, 157, 0.14); color: var(--green); }
+.notify-success .notify-title { color: var(--green); }
+.notify-success .notify-timer { background: var(--green); }
+
+.notify-error { border-color: rgba(244, 63, 94, 0.5); }
+.notify-error .notify-icon { background: rgba(244, 63, 94, 0.16); color: #fda4af; }
+.notify-error .notify-title { color: #fda4af; }
+.notify-error .notify-timer { background: var(--red); }
+
+.notify-warn { border-color: rgba(251, 191, 36, 0.48); }
+.notify-warn .notify-icon { background: rgba(251, 191, 36, 0.15); color: var(--amber); }
+.notify-warn .notify-title { color: var(--amber); }
+.notify-warn .notify-timer { background: var(--amber); }
+
+.notify-info { border-color: rgba(0, 229, 255, 0.45); }
+.notify-info .notify-icon { background: rgba(0, 229, 255, 0.14); color: var(--cyan); }
+.notify-info .notify-title { color: var(--cyan); }
+.notify-info .notify-timer { background: var(--cyan); }
+
+.muted { color: var(--text-3); font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="ambient-orb orb-1"></div>
+<div class="ambient-orb orb-2"></div>
+
+<header>
+  <div class="brand">
+    <div class="logo">PIU~PIU CLOUD</div>
+    <span class="live-pill" id="live-pill"><span class="live-dot"></span><span id="live-text">ONLINE</span></span>
+  </div>
+  <div class="stats">
+    <div class="stat-chip">DB:<strong id="stat-db">...</strong></div>
+    <div class="stat-chip">ACCOUNTS:<strong id="stat-accounts">0</strong></div>
+    <div class="stat-chip">ORBS:<strong id="stat-orbs">0</strong></div>
+    <div class="stat-chip">OUTBOUND IP:<strong id="stat-ip">chưa kiểm tra</strong></div>
+  </div>
+</header>
+
+<main>
+  <!-- GLOBAL PROXY -->
+  <section class="card">
+    <div class="card-title">
+      <span>Global Proxy (áp dụng toàn bộ request Discord & lưu trên Supabase)</span>
+      <span id="proxy-badge" class="badge">Chưa gắn proxy</span>
+    </div>
+    <div class="row">
+      <div class="grow">
+        <input id="proxy-input" placeholder="http://user:pass@ip:port hoặc ip:port:user:pass">
+      </div>
+      <button class="btn btn-cyan" onclick="saveProxy()">Áp dụng & Lưu</button>
+      <button class="btn btn-violet" onclick="testProxyIp()">Test IP</button>
+      <button class="btn btn-red" onclick="clearProxy()">Xóa Proxy</button>
+    </div>
+  </section>
+
+  <!-- CONTROLS -->
+  <section class="card">
+    <div class="card-title">
+      <span>Điều khiển tài khoản & nhiệm vụ</span>
+      <span class="muted">Nếu Discord yêu cầu CAPTCHA khi nhận quà, hoàn tất thủ công trong ứng dụng Discord.</span>
+    </div>
+    <div class="row">
+      <select id="run-mode" style="width:auto; min-width:220px;">
+        <option value="parallel">Chế độ: Song song (Parallel)</option>
+        <option value="sequential">Chế độ: Tuần tự (Sequential)</option>
+      </select>
+      <button class="btn btn-cyan" onclick="reloadAllAccounts()">↻ Tải lại Quest</button>
+      <button class="btn btn-green" id="btn-run-all" onclick="runAll()">▶ Chạy tất cả</button>
+      <button class="btn btn-red" onclick="stopAll()">■ Dừng</button>
+      <button class="btn btn-violet" onclick="openModal('modal-login')">+ Đăng nhập TK/MK</button>
+      <button class="btn btn-amber" onclick="openModal('modal-token')">+ Thêm Token</button>
+    </div>
+  </section>
+
+  <!-- ACCOUNTS & QUESTS -->
+  <section id="accounts-container"></section>
+
+  <!-- LOGS -->
+  <section class="card">
+    <div class="card-title">
+      <span>Live Console (SSE)</span>
+      <button class="btn btn-sm" onclick="document.getElementById('log-box').innerHTML=''">Xóa log</button>
+    </div>
+    <div id="log-box" class="logs"></div>
+  </section>
+</main>
+
+<!-- MODAL: ADD TOKEN -->
+<div id="modal-token" class="modal-backdrop" onclick="if(event.target===this) closeModal('modal-token')">
+  <div class="modal">
+    <div class="card-title" style="margin:0;"><span>Thêm Discord Token (lưu vào Supabase)</span></div>
+    <textarea id="token-input" rows="4" placeholder="Dán 1 hoặc nhiều Discord token (mỗi dòng 1 token)..."></textarea>
+    <input id="token-label" placeholder="Nhãn tùy chọn (bỏ trống tự lấy tên tài khoản)">
+    <div class="row" style="justify-content:flex-end;">
+      <button class="btn" onclick="closeModal('modal-token')">Hủy</button>
+      <button class="btn btn-green" onclick="addTokens()">Xác thực & Lưu</button>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: LOGIN -->
+<div id="modal-login" class="modal-backdrop" onclick="if(event.target===this) closeLoginModal()">
+  <div class="modal">
+    <div class="card-title" style="margin:0;"><span>Đăng nhập Discord (Email/SĐT + Mật khẩu)</span></div>
+    <input id="login-email" placeholder="Email hoặc Số điện thoại">
+    <input id="login-pass" type="password" placeholder="Mật khẩu">
+    <input id="login-label" placeholder="Nhãn tùy chọn">
+    <div id="mfa-section" style="display:none; flex-direction:column; gap:8px;">
+      <div id="mfa-methods-info" class="muted"></div>
+      <input id="mfa-code" placeholder="Nhập mã 2FA (6 số hoặc backup code)">
+      <div class="row">
+        <select id="mfa-type" class="grow" onchange="toggleSmsSendBtn()">
+          <option value="totp">Authenticator (TOTP)</option>
+          <option value="sms">SMS</option>
+          <option value="backup">Backup Code</option>
+        </select>
+        <button class="btn btn-cyan" id="btn-send-sms" style="display:none;" onclick="sendMfaSms()">Gửi mã SMS</button>
+      </div>
+    </div>
+    <div class="row" style="justify-content:flex-end;">
+      <button class="btn" onclick="closeLoginModal()">Hủy</button>
+      <button class="btn btn-violet" id="btn-login-submit" onclick="submitLogin()">Đăng nhập</button>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: CUSTOM CONFIRM (THAY THẾ WINDOW.CONFIRM) -->
+<div id="modal-confirm" class="modal-backdrop" onclick="if(event.target===this) resolveConfirm(false)">
+  <div class="modal" style="max-width:420px;">
+    <div class="card-title" style="margin:0;"><span id="confirm-title">Xác nhận thao tác</span></div>
+    <div id="confirm-msg" style="font-size:13.5px; color:var(--text-2); line-height:1.5;"></div>
+    <div class="row" style="justify-content:flex-end; margin-top:4px;">
+      <button class="btn" onclick="resolveConfirm(false)">Hủy bỏ</button>
+      <button class="btn btn-red" id="confirm-ok-btn" onclick="resolveConfirm(true)">Xác nhận</button>
+    </div>
+  </div>
+</div>
+
+<!-- STACKED TOAST NOTIFICATIONS -->
+<div id="notify-stack" aria-live="polite"></div>
+
+<script>
+let accounts = [];
+let accountDetails = {};
+let mfaPending = null;
+let confirmResolver = null;
+
+function notify(msg, type = 'info', title = null, duration = 4200) {
+  const stack = document.getElementById('notify-stack');
+  const map = {
+    success: { icon: '✓', defaultTitle: 'Thành công' },
+    error:   { icon: '✕', defaultTitle: 'Lỗi' },
+    warn:    { icon: '!', defaultTitle: 'Cảnh báo' },
+    info:    { icon: 'i', defaultTitle: 'Thông báo' },
+  };
+  const cfg = map[type] || map.info;
+  const el = document.createElement('div');
+  el.className = `notify-item notify-${type}`;
+  el.style.setProperty('--dur', `${duration}ms`);
+  el.innerHTML = `
+    <div class="notify-icon">${cfg.icon}</div>
+    <div class="notify-body">
+      <div class="notify-title">${escapeHtml(title || cfg.defaultTitle)}</div>
+      <div class="notify-msg">${escapeHtml(msg)}</div>
+    </div>
+    <button class="notify-close" aria-label="Đóng">×</button>
+    <div class="notify-timer"></div>
+  `;
+  const dismiss = () => {
+    if (el.classList.contains('leaving')) return;
+    el.classList.add('leaving');
+    setTimeout(() => el.remove(), 220);
+  };
+  el.addEventListener('click', dismiss);
+  stack.appendChild(el);
+  if (stack.children.length > 5) stack.firstElementChild?.remove();
+  setTimeout(dismiss, duration);
+}
+
+function customConfirm({ title = 'Xác nhận thao tác', message = '', confirmText = 'Xác nhận', danger = true } = {}) {
+  return new Promise((resolve) => {
+    confirmResolver = resolve;
+    document.getElementById('confirm-title').textContent = title;
+    document.getElementById('confirm-msg').textContent = message;
+    const okBtn = document.getElementById('confirm-ok-btn');
+    okBtn.textContent = confirmText;
+    okBtn.className = `btn ${danger ? 'btn-red' : 'btn-cyan'}`;
+    openModal('modal-confirm');
+  });
+}
+
+function resolveConfirm(result) {
+  closeModal('modal-confirm');
+  if (confirmResolver) {
+    const fn = confirmResolver;
+    confirmResolver = null;
+    fn(result);
+  }
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    if (confirmResolver) resolveConfirm(false);
+    closeModal('modal-token');
+    closeLoginModal();
+  }
+});
+
+function appendLog(msg, type = 'info', ts = new Date().toLocaleTimeString()) {
+  const box = document.getElementById('log-box');
+  const div = document.createElement('div');
+  div.className = `log-${type}`;
+  div.textContent = `[${ts}] ${msg}`;
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+}
+
+function openModal(id) { document.getElementById(id).classList.add('open'); }
+function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+
+function closeLoginModal() {
+  mfaPending = null;
+  document.getElementById('mfa-section').style.display = 'none';
+  document.getElementById('btn-send-sms').style.display = 'none';
+  document.getElementById('mfa-code').value = '';
+  document.getElementById('mfa-methods-info').textContent = '';
+  document.getElementById('btn-login-submit').textContent = 'Đăng nhập';
+  closeModal('modal-login');
+}
+
+function toggleSmsSendBtn() {
+  const isSms = document.getElementById('mfa-type').value === 'sms';
+  document.getElementById('btn-send-sms').style.display = isSms ? 'inline-block' : 'none';
+}
+
+async function sendMfaSms() {
+  if (!mfaPending?.ticket) return notify('Chưa có phiên 2FA, vui lòng đăng nhập lại', 'warn');
+  if (mfaPending.sms === false) {
+    return notify('Tài khoản này chưa bật SMS Backup 2FA trên Discord (sms=false) — hãy dùng Authenticator (TOTP) hoặc Backup Code.', 'warn', 'SMS không khả dụng', 5500);
+  }
+  const btn = document.getElementById('btn-send-sms');
+  btn.disabled = true;
+  try {
+    const res = await api('/api/auth/mfa/sms/send', {
+      method: 'POST',
+      body: JSON.stringify({ ticket: mfaPending.ticket }),
+    });
+    notify(res.phone ? `Đã gửi mã SMS tới ${res.phone}` : 'Discord đã gửi mã SMS về điện thoại', 'success');
+  } catch (err) {
+    notify(err.message, 'error');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function maskProxy(p) {
+  if (!p) return null;
+  return p.replace(/:([^:@/]+)@/, ':***@');
+}
+
+function updateProxyBadge(proxy) {
+  const badge = document.getElementById('proxy-badge');
+  const input = document.getElementById('proxy-input');
+  if (proxy) {
+    badge.textContent = 'ACTIVE: ' + maskProxy(proxy);
+    badge.className = 'badge badge-green';
+    if (!input.value) input.value = proxy;
+  } else {
+    badge.textContent = 'Chưa gắn proxy (Direct IP)';
+    badge.className = 'badge badge-amber';
+  }
+}
+
+async function api(url, opts = {}) {
+  const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    ...opts,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok && data.error) throw new Error(data.error);
+  return data;
+}
+
+async function init() {
+  try {
+    const cfg = await api('/api/config');
+    document.getElementById('stat-db').textContent = cfg.dbConfigured ? 'SUPABASE OK' : 'NO DB';
+    accounts = cfg.accounts || [];
+    updateProxyBadge(cfg.proxy);
+    renderAccounts();
+    await reloadAllAccounts();
+    testProxyIp(true);
+  } catch (err) {
+    appendLog('Init error: ' + err.message, 'error');
+    notify(err.message, 'error', 'Lỗi khởi tạo');
+  }
+  connectSSE();
+}
+
+function connectSSE() {
+  const es = new EventSource('/api/events');
+  es.addEventListener('log', (e) => {
+    const d = JSON.parse(e.data);
+    appendLog(d.message, d.type, d.timestamp);
+  });
+  es.addEventListener('proxy-update', (e) => {
+    const d = JSON.parse(e.data);
+    updateProxyBadge(d.proxy);
+  });
+  es.addEventListener('status', (e) => {
+    const d = JSON.parse(e.data);
+    document.getElementById('live-text').textContent = d.isRunning ? 'RUNNING' : 'ONLINE';
+  });
+  es.addEventListener('quest-progress', (e) => {
+    const d = JSON.parse(e.data);
+    updateQuestRow(d.token, d.questId, { progress: d.progress, target: d.target });
+  });
+  es.addEventListener('quest-state', (e) => {
+    const d = JSON.parse(e.data);
+    updateQuestRow(d.token, d.questId, { state: d.state });
+  });
+  es.addEventListener('orb-update', (e) => {
+    const d = JSON.parse(e.data);
+    if (d.token && accountDetails[d.token]) {
+      accountDetails[d.token].balance = d.balance;
+      updateHeaderTotals();
+      renderAccounts();
+    }
+  });
+}
+
+function updateQuestRow(token, questId, patch) {
+  const detail = accountDetails[token];
+  if (!detail) return;
+  const list = [...(detail.quests || []), ...(detail.claimableQuests || [])];
+  const q = list.find((item) => item.id === questId);
+  if (!q) return;
+  if (typeof patch.progress === 'number') q.progress = patch.progress;
+  if (typeof patch.target === 'number') q.target = patch.target;
+  if (patch.state) q.uiState = patch.state;
+  renderAccounts();
+}
+
+function updateHeaderTotals() {
+  document.getElementById('stat-accounts').textContent = String(accounts.length);
+  let orbs = 0;
+  for (const a of accounts) {
+    orbs += accountDetails[a.token]?.balance || 0;
+  }
+  document.getElementById('stat-orbs').textContent = orbs.toLocaleString();
+}
+
+async function saveProxy() {
+  try {
+    const val = document.getElementById('proxy-input').value.trim();
+    const res = await api('/api/proxy', { method: 'POST', body: JSON.stringify({ proxy: val }) });
+    updateProxyBadge(res.proxy);
+    notify('Đã lưu Global Proxy vào Supabase', 'success');
+    await testProxyIp();
+  } catch (err) {
+    notify(err.message, 'error');
+  }
+}
+
+async function clearProxy() {
+  const ok = await customConfirm({
+    title: 'Xóa Global Proxy',
+    message: 'Tắt proxy và chuyển toàn bộ request về IP trực tiếp của server?',
+    confirmText: 'Xóa Proxy',
+  });
+  if (!ok) return;
+  try {
+    await api('/api/proxy', { method: 'POST', body: JSON.stringify({ proxy: '' }) });
+    document.getElementById('proxy-input').value = '';
+    updateProxyBadge(null);
+    notify('Đã xóa proxy và chuyển về Direct IP', 'info');
+    await testProxyIp(true);
+  } catch (err) {
+    notify(err.message, 'error');
+  }
+}
+
+async function testProxyIp(silent = false) {
+  try {
+    const res = await api('/api/proxy/ip');
+    if (res.success && res.ip) {
+      document.getElementById('stat-ip').textContent = res.ip;
+      if (!silent) notify('Outbound IP hiện tại: ' + res.ip, 'success', 'Kết nối thành công');
+    } else {
+      document.getElementById('stat-ip').textContent = 'LỖI PROXY';
+      if (!silent) notify(res.error || 'Không kết nối được qua proxy', 'error', 'Proxy lỗi');
+    }
+  } catch (err) {
+    if (!silent) notify(err.message, 'error');
+  }
+}
+
+async function reloadAllAccounts() {
+  updateHeaderTotals();
+  for (const acc of accounts) {
+    try {
+      const res = await api('/api/account-info', { method: 'POST', body: JSON.stringify({ token: acc.token }) });
+      if (res.success) accountDetails[acc.token] = res.data;
+    } catch (err) {
+      accountDetails[acc.token] = { error: err.message, quests: [], claimableQuests: [], balance: 0 };
+    }
+  }
+  updateHeaderTotals();
+  renderAccounts();
+}
+
+function renderStateBadge(q) {
+  const s = q.uiState;
+  if (s === 'claimed' || q.isClaimed) return '<span class="badge badge-green">✓ ĐÃ NHẬN</span>';
+  if (s === 'claiming') return '<span class="badge badge-cyan">⏳ ĐANG CLAIM</span>';
+  if (s === 'working') return '<span class="badge badge-cyan">● ĐANG CHẠY</span>';
+  if (s === 'captcha_required') return '<span class="badge badge-amber">⚠ CẦN CAPTCHA THỦ CÔNG</span>';
+  if (s === 'claim_failed') return '<span class="badge badge-amber">⚠ CLAIM SAU</span>';
+  if (s === 'failed') return '<span class="badge badge-red">✖ LỖI</span>';
+  if (q.isCompleted) return '<span class="badge badge-green">✓ XONG (CHỜ CLAIM)</span>';
+  return '<span class="badge">CHỜ</span>';
+}
+
+function renderAccounts() {
+  const root = document.getElementById('accounts-container');
+  if (!accounts.length) {
+    root.innerHTML = '<div class="card muted">Chưa có tài khoản nào trong Supabase. Nhấn "+ Thêm Token" hoặc "+ Đăng nhập TK/MK" để bắt đầu.</div>';
+    return;
+  }
+  root.innerHTML = accounts.map((acc) => {
+    const d = accountDetails[acc.token];
+    const allQuests = [...(d?.claimableQuests || []), ...(d?.quests || [])];
+    const title = d?.user ? `${d.user.global_name || d.user.username} (@${d.user.username})` : acc.label;
+    const rows = allQuests.length
+      ? allQuests.map((q) => {
+          const pct = q.target > 0 ? Math.min(100, Math.round((q.progress / q.target) * 100)) : 0;
+          const isDone = q.isCompleted || pct >= 100;
+          return `<tr>
+            <td>${escapeHtml(q.name)}</td>
+            <td><span class="badge">${escapeHtml(q.taskType || '-')}</span></td>
+            <td>${escapeHtml(q.reward || '-')}</td>
+            <td class="progress-wrap">
+              <div style="font-family:'Share Tech Mono',monospace;font-size:11px;">${q.progress} / ${q.target} (${pct}%)</div>
+              <div class="progress-bar"><div class="progress-fill ${isDone ? 'done' : ''}" style="width:${pct}%"></div></div>
+            </td>
+            <td>${renderStateBadge(q)}</td>
+            <td>
+              <div class="row" style="gap:6px;">
+                ${!isDone ? `<button class="btn btn-sm btn-green" onclick="runSingle('${encodeURIComponent(acc.token)}','${q.id}')">▶ Chạy</button>` : ''}
+                ${!q.isClaimed ? `<button class="btn btn-sm btn-violet" onclick="claimQuest('${encodeURIComponent(acc.token)}','${q.id}')">★ Claim</button>` : ''}
+              </div>
+            </td>
+          </tr>`;
+        }).join('')
+      : `<tr><td colspan="6" class="muted">${d?.error ? 'Lỗi tải tài khoản: ' + escapeHtml(d.error) : 'Không có nhiệm vụ đang chờ.'}</td></tr>`;
+
+    return `<div class="account-box">
+      <div class="account-header">
+        <div>
+          <div class="account-name">${escapeHtml(title)}</div>
+          <div class="account-meta">ID: ${escapeHtml(d?.user?.id || 'N/A')} · Orbs: ${(d?.balance || 0).toLocaleString()}</div>
+        </div>
+        <div class="row">
+          <button class="btn btn-sm btn-green" onclick="runForAccount('${encodeURIComponent(acc.token)}')">▶ Chạy acc này</button>
+          <button class="btn btn-sm btn-red" onclick="deleteAccount('${encodeURIComponent(acc.token)}')">Xóa</button>
+        </div>
+      </div>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>Nhiệm vụ</th><th>Loại</th><th>Phần thưởng</th><th>Tiến trình</th><th>Trạng thái</th><th>Hành động</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function escapeHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+}
+
+async function addTokens() {
+  try {
+    const token = document.getElementById('token-input').value.trim();
+    const label = document.getElementById('token-label').value.trim();
+    if (!token) return notify('Vui lòng nhập ít nhất 1 Discord token', 'warn');
+    const res = await api('/api/accounts/add', { method: 'POST', body: JSON.stringify({ token, label, verify: true }) });
+    accounts = res.accounts || [];
+    const failed = (res.results || []).filter((r) => !r.success);
+    document.getElementById('token-input').value = '';
+    document.getElementById('token-label').value = '';
+    closeModal('modal-token');
+    if (failed.length) {
+      notify(`Lưu xong, nhưng ${failed.length} token không hợp lệ`, 'warn');
+    } else {
+      notify('Đã xác thực và lưu tài khoản vào Supabase', 'success');
+    }
+    await reloadAllAccounts();
+  } catch (err) {
+    notify(err.message, 'error');
+  }
+}
+
+async function submitLogin() {
+  try {
+    const label = document.getElementById('login-label').value.trim();
+    if (mfaPending) {
+      const code = document.getElementById('mfa-code').value.trim();
+      const mfaType = document.getElementById('mfa-type').value;
+      if (!code) return notify('Vui lòng nhập mã 2FA', 'warn');
+      const res = await api('/api/auth/mfa', {
+        method: 'POST',
+        body: JSON.stringify({ ...mfaPending, code, mfaType, label }),
+      });
+      accounts = res.accounts || [];
+      closeLoginModal();
+      notify('Đăng nhập 2FA thành công & đã lưu vào Supabase', 'success');
+      await reloadAllAccounts();
+      return;
+    }
+    const login = document.getElementById('login-email').value.trim();
+    const password = document.getElementById('login-pass').value;
+    if (!login || !password) return notify('Vui lòng nhập đầy đủ Email/SĐT và Mật khẩu', 'warn');
+    const res = await api('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ login, password, label }),
+    });
+    if (res.mfaRequired) {
+      mfaPending = {
+        ticket: res.ticket,
+        loginInstanceId: res.loginInstanceId,
+        totp: Boolean(res.totp),
+        sms: Boolean(res.sms),
+        backup: Boolean(res.backup),
+      };
+      document.getElementById('mfa-methods-info').textContent =
+        `Discord hỗ trợ: TOTP=${mfaPending.totp ? 'Có' : 'Không'} · SMS=${mfaPending.sms ? 'Có' : 'Không'} · Backup=${mfaPending.backup ? 'Có' : 'Không'}`;
+      document.getElementById('mfa-section').style.display = 'flex';
+      document.getElementById('btn-login-submit').textContent = 'Xác nhận 2FA';
+      toggleSmsSendBtn();
+      notify('Tài khoản bật 2FA — kiểm tra phương thức hỗ trợ trong khung đăng nhập', 'info', 'Yêu cầu 2FA');
+      return;
+    }
+    accounts = res.accounts || [];
+    closeLoginModal();
+    notify('Đăng nhập thành công & đã lưu vào Supabase', 'success');
+    await reloadAllAccounts();
+  } catch (err) {
+    notify(err.message, 'error', 'Đăng nhập thất bại', 5500);
+  }
+}
+
+async function deleteAccount(encodedToken) {
+  const token = decodeURIComponent(encodedToken);
+  const ok = await customConfirm({
+    title: 'Xóa tài khoản',
+    message: 'Bạn có chắc muốn xóa tài khoản này khỏi cơ sở dữ liệu Supabase?',
+    confirmText: 'Xóa tài khoản',
+  });
+  if (!ok) return;
+  try {
+    const res = await api('/api/accounts/delete', { method: 'POST', body: JSON.stringify({ token }) });
+    accounts = res.accounts || [];
+    delete accountDetails[token];
+    updateHeaderTotals();
+    renderAccounts();
+    notify('Đã xóa tài khoản khỏi Supabase', 'info');
+  } catch (err) {
+    notify(err.message, 'error');
+  }
+}
+
+async function runAll() {
+  try {
+    const mode = document.getElementById('run-mode').value;
+    await api('/api/run', { method: 'POST', body: JSON.stringify({ mode }) });
+    document.getElementById('live-text').textContent = 'RUNNING';
+    notify('Đã bắt đầu chạy tất cả tài khoản', 'success');
+  } catch (err) {
+    notify(err.message, 'error');
+  }
+}
+
+async function runForAccount(encodedToken) {
+  try {
+    const mode = document.getElementById('run-mode').value;
+    await api('/api/run', { method: 'POST', body: JSON.stringify({ mode, targetToken: decodeURIComponent(encodedToken) }) });
+    document.getElementById('live-text').textContent = 'RUNNING';
+    notify('Đã bắt đầu chạy nhiệm vụ cho tài khoản', 'success');
+  } catch (err) {
+    notify(err.message, 'error');
+  }
+}
+
+async function runSingle(encodedToken, questId) {
+  try {
+    await api('/api/run', { method: 'POST', body: JSON.stringify({ targetToken: decodeURIComponent(encodedToken), targetQuestId: questId }) });
+    notify('Đã khởi chạy quest lẻ', 'info');
+  } catch (err) {
+    notify(err.message, 'error');
+  }
+}
+
+async function claimQuest(encodedToken, questId) {
+  try {
+    const token = decodeURIComponent(encodedToken);
+    updateQuestRow(token, questId, { state: 'claiming' });
+    const res = await api('/api/claim-quest', { method: 'POST', body: JSON.stringify({ token, questId }) });
+    if (res.success) {
+      updateQuestRow(token, questId, { state: 'claimed' });
+      notify('Nhận quà thành công!', 'success');
+    } else {
+      const isCap = res.outcome?.status === 'captcha_required';
+      updateQuestRow(token, questId, { state: isCap ? 'captcha_required' : 'claim_failed' });
+      notify(res.outcome?.error || 'Claim thất bại', isCap ? 'warn' : 'error', isCap ? 'Cần xác minh thủ công' : 'Claim thất bại', 5500);
+    }
+  } catch (err) {
+    notify(err.message, 'error');
+  }
+}
+
+async function stopAll() {
+  try {
+    await api('/api/stop', { method: 'POST' });
+    document.getElementById('live-text').textContent = 'ONLINE';
+    notify('Đã gửi lệnh dừng toàn bộ tiến trình', 'warn');
+  } catch (err) {
+    notify(err.message, 'error');
+  }
+}
+
+init();
+</script>
+</body>
+</html>
