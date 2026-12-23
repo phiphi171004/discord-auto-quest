@@ -2,9 +2,15 @@ import crypto from 'node:crypto';
 import { Pool } from 'pg';
 
 export interface AccountEntry {
-	id?: number;
+	id: number;
 	userId?: number;
 	token: string;
+	label: string;
+	createdAt?: string;
+}
+
+export interface PublicAccountEntry {
+	id: number;
 	label: string;
 	createdAt?: string;
 }
@@ -139,14 +145,24 @@ export async function initDb(): Promise<void> {
 		);
 	`);
 
+	// Bật RLS trên toàn bộ bảng trong schema public để chặn PostgREST anon key đọc trực tiếp.
+	// Kết nối pg của server (role postgres/service) vẫn hoạt động bình thường.
+	await p.query('ALTER TABLE web_users ENABLE ROW LEVEL SECURITY;');
+	await p.query('ALTER TABLE web_sessions ENABLE ROW LEVEL SECURITY;');
+	await p.query('ALTER TABLE accounts ENABLE ROW LEVEL SECURITY;');
+	await p.query('ALTER TABLE app_settings ENABLE ROW LEVEL SECURITY;');
+
 	// Seed admin mặc định khi chưa có user nào trong DB
 	const countRes = await p.query<{ cnt: string }>('SELECT COUNT(*)::text AS cnt FROM web_users');
 	let adminId: number | null = null;
 	if (Number(countRes.rows[0]?.cnt || 0) === 0) {
 		const adminUser = normalizeUsername(process.env.ADMIN_USER || 'admin') || 'admin';
-		const adminPass = (process.env.ADMIN_PASS || process.env.WEB_PASS || '').trim() || 'admin123';
-		if (!process.env.ADMIN_PASS && !process.env.WEB_PASS) {
-			console.warn('[Auth] Chưa đặt ADMIN_PASS/WEB_PASS — đang seed admin mặc định (admin / admin123), hãy đổi ngay!');
+		const envPass = (process.env.ADMIN_PASS || process.env.WEB_PASS || '').trim();
+		const adminPass = envPass || crypto.randomBytes(12).toString('base64url');
+		if (!envPass) {
+			console.warn(
+				`[Auth] Chưa đặt ADMIN_PASS/WEB_PASS — đã sinh mật khẩu admin ngẫu nhiên một lần cho "${adminUser}": ${adminPass} (hãy đặt ADMIN_PASS hoặc đổi ngay sau khi đăng nhập!)`
+			);
 		}
 		const inserted = await p.query<{ id: number }>(
 			`INSERT INTO web_users (username, password_hash, role, is_active)
@@ -339,6 +355,34 @@ export async function listAccounts(userId: number): Promise<AccountEntry[]> {
 		label: r.label,
 		createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
 	}));
+}
+
+export async function getOwnedAccount(userId: number, accountId: number): Promise<AccountEntry | null> {
+	if (!isDbConfigured() || !Number.isInteger(accountId) || accountId <= 0) return null;
+	const res = await getPool().query<{ id: number; user_id: number; token: string; label: string; created_at: Date }>(
+		'SELECT id, user_id, token, label, created_at FROM accounts WHERE user_id = $1 AND id = $2 LIMIT 1',
+		[userId, accountId]
+	);
+	const r = res.rows[0];
+	if (!r) return null;
+	return {
+		id: r.id,
+		userId: r.user_id,
+		token: r.token,
+		label: r.label,
+		createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
+	};
+}
+
+export async function deleteAccountById(userId: number, accountId: number): Promise<AccountEntry | null> {
+	const existing = await getOwnedAccount(userId, accountId);
+	if (!existing) return null;
+	await getPool().query('DELETE FROM accounts WHERE user_id = $1 AND id = $2', [userId, accountId]);
+	return existing;
+}
+
+export function toPublicAccount(a: AccountEntry): PublicAccountEntry {
+	return { id: a.id, label: a.label, createdAt: a.createdAt };
 }
 
 export async function userOwnsToken(userId: number, token: string): Promise<boolean> {

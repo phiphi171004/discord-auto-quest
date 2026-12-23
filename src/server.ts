@@ -3,6 +3,7 @@ dns.setDefaultResultOrder('ipv4first');
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import net from 'node:net';
 
 // Tự động nạp file .env khi chạy local (không ghi đè env thật do Render cấp)
 (function loadDotEnv() {
@@ -53,6 +54,8 @@ import {
 	checkDbHealth,
 	isDbConfigured,
 	WebUser,
+	AccountEntry,
+	hashPassword,
 	findUserByUsername,
 	verifyPassword,
 	normalizeUsername,
@@ -65,9 +68,10 @@ import {
 	getSessionUser,
 	deleteSession,
 	listAccounts,
-	userOwnsToken,
+	getOwnedAccount,
+	deleteAccountById,
+	toPublicAccount,
 	upsertAccount,
-	deleteAccount,
 	getSetting,
 	setSetting,
 	closeDb,
@@ -76,9 +80,36 @@ import {
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = '0.0.0.0';
 const PUBLIC_INDEX_PATH = path.resolve(__dirname, '..', 'public', 'index.html');
+const PUBLIC_APP_JS_PATH = path.resolve(__dirname, '..', 'public', 'app.js');
 const SESSION_COOKIE_NAME = 'piupiu_sid';
 const SESSION_MAX_AGE_SEC = 30 * 24 * 60 * 60;
 const MAX_RECENT_LOGS = 80;
+const MAX_TOKENS_PER_BATCH = 20;
+const MAX_NONECAP_KEYS_PER_BATCH = 10;
+
+// Hash giả lập để thời gian verifyPassword luôn đồng đều khi username không tồn tại (chống timing enumeration).
+const DUMMY_PASSWORD_HASH = hashPassword('dummy-constant-time-pad-value');
+
+const CSP_POLICY = [
+	"default-src 'self'",
+	"script-src 'self'",
+	"style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+	"font-src 'self' https://fonts.gstatic.com",
+	"img-src 'self' https://cdn.discordapp.com data:",
+	"connect-src 'self'",
+	"object-src 'none'",
+	"base-uri 'self'",
+	"form-action 'self'",
+	"frame-ancestors 'none'",
+].join('; ');
+
+class HttpError extends Error {
+	status: number;
+	constructor(status: number, message: string) {
+		super(message);
+		this.status = status;
+	}
+}
 
 interface LiveQuestState {
 	state?: string;
@@ -92,9 +123,9 @@ interface UserRuntime {
 	isRunning: boolean;
 	singleRunAborted: boolean;
 	runningSingleQuests: Set<string>;
-	botPoolByToken: Map<string, HieuTool>;
-	activeAccountTokens: Set<string>;
-	liveQuestStates: Map<string, Map<string, LiveQuestState>>;
+	botPoolByAccountId: Map<number, HieuTool>;
+	activeAccountIds: Set<number>;
+	liveQuestStates: Map<number, Map<string, LiveQuestState>>;
 	recentLogs: { message: string; type: string; timestamp: string }[];
 	sseClients: http.ServerResponse[];
 	engineCtx: EngineUserContext;
@@ -103,9 +134,103 @@ interface UserRuntime {
 const userRuntimes = new Map<number, UserRuntime>();
 
 // shortcut: in-memory login throttle resets on restart and is per-instance; move to Redis/DB if horizontally scaled
-const loginAttempts = new Map<string, { count: number; resetAt: number }>();
-const LOGIN_MAX_ATTEMPTS = 8;
+const loginAttemptsByIpUser = new Map<string, { count: number; resetAt: number }>();
+const loginAttemptsByUser = new Map<string, { count: number; resetAt: number }>();
+const LOGIN_MAX_PER_IP_USER = 8;
+const LOGIN_MAX_PER_USER = 15;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+
+function isPrivateOrBlockedIp(ipRaw: string): boolean {
+	const ip = ipRaw.trim().toLowerCase();
+	if (!ip) return true;
+	if (ip.startsWith('::ffff:')) {
+		return isPrivateOrBlockedIp(ip.slice(7));
+	}
+	const ver = net.isIP(ip);
+	if (ver === 4) {
+		const parts = ip.split('.').map(Number);
+		if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
+		const [a, b] = parts;
+		if (a === 0 || a === 10 || a === 127) return true;
+		if (a === 169 && b === 254) return true; // link-local / cloud metadata
+		if (a === 172 && b >= 16 && b <= 31) return true;
+		if (a === 192 && b === 168) return true;
+		if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+		if (a >= 224) return true; // multicast / reserved
+		return false;
+	}
+	if (ver === 6) {
+		if (ip === '::' || ip === '::1') return true;
+		if (ip.startsWith('fc') || ip.startsWith('fd')) return true; // ULA
+		if (ip.startsWith('fe8') || ip.startsWith('fe9') || ip.startsWith('fea') || ip.startsWith('feb')) return true; // link-local
+		return false;
+	}
+	return true;
+}
+
+async function validateProxyUrlForSsrf(rawProxy?: string | null): Promise<string | null> {
+	const normalized = normalizeProxyUrl(rawProxy);
+	if (!normalized) return null;
+	let parsed: URL;
+	try {
+		parsed = new URL(normalized);
+	} catch {
+		throw new HttpError(400, 'Định dạng Proxy URL không hợp lệ');
+	}
+	if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(parsed.protocol)) {
+		throw new HttpError(400, 'Chỉ hỗ trợ proxy http, https hoặc socks5');
+	}
+	const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+	if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+		throw new HttpError(400, 'Không được dùng địa chỉ nội bộ / localhost làm proxy');
+	}
+	if (net.isIP(host)) {
+		if (isPrivateOrBlockedIp(host)) {
+			throw new HttpError(400, 'Không được dùng IP nội bộ / loopback / metadata làm proxy');
+		}
+		return normalized;
+	}
+	let addrs: dns.LookupAddress[];
+	try {
+		addrs = await dns.promises.lookup(host, { all: true });
+	} catch {
+		throw new HttpError(400, 'Không phân giải được tên miền proxy');
+	}
+	if (!addrs.length || addrs.some((a) => isPrivateOrBlockedIp(a.address))) {
+		throw new HttpError(400, 'Tên miền proxy trỏ về IP nội bộ không được phép');
+	}
+	return normalized;
+}
+
+function isRequestHttps(req: http.IncomingMessage): boolean {
+	return (
+		String(req.headers['x-forwarded-proto'] || '').toLowerCase().split(',')[0].trim() === 'https' ||
+		Boolean((req.socket as any)?.encrypted)
+	);
+}
+
+function applySecurityHeaders(req: http.IncomingMessage, res: http.ServerResponse) {
+	res.setHeader('Content-Security-Policy', CSP_POLICY);
+	res.setHeader('X-Frame-Options', 'DENY');
+	res.setHeader('X-Content-Type-Options', 'nosniff');
+	res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+	res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+	if (isRequestHttps(req)) {
+		res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+	}
+}
+
+function isSameOriginAllowed(req: http.IncomingMessage): boolean {
+	const origin = req.headers.origin;
+	if (!origin) return true;
+	const host = req.headers.host;
+	if (!host) return false;
+	try {
+		return new URL(origin).host === host;
+	} catch {
+		return false;
+	}
+}
 
 function userProxySettingKey(userId: number): string {
 	return `user:${userId}:proxy`;
@@ -124,8 +249,8 @@ function getOrCreateRuntime(userId: number): UserRuntime {
 		isRunning: false,
 		singleRunAborted: false,
 		runningSingleQuests: new Set(),
-		botPoolByToken: new Map(),
-		activeAccountTokens: new Set(),
+		botPoolByAccountId: new Map(),
+		activeAccountIds: new Set(),
 		liveQuestStates: new Map(),
 		recentLogs: [],
 		sseClients: [],
@@ -167,22 +292,21 @@ async function ensureUserRuntime(userId: number): Promise<UserRuntime> {
 	return rt;
 }
 
-function getOrCreateBot(rt: UserRuntime, token: string): HieuTool {
-	const key = token.trim();
-	let bot = rt.botPoolByToken.get(key);
+function getOrCreateBot(rt: UserRuntime, account: AccountEntry): HieuTool {
+	let bot = rt.botPoolByAccountId.get(account.id);
 	if (!bot) {
-		bot = new HieuTool(key);
-		rt.botPoolByToken.set(key, bot);
+		bot = new HieuTool(account.token);
+		rt.botPoolByAccountId.set(account.id, bot);
 	}
 	return bot;
 }
 
-function recordLiveQuestState(rt: UserRuntime, token: string, questId: string, patch: LiveQuestState) {
-	if (!token || !questId) return;
-	let byQuest = rt.liveQuestStates.get(token);
+function recordLiveQuestState(rt: UserRuntime, accountId: number, questId: string, patch: LiveQuestState) {
+	if (!accountId || !questId) return;
+	let byQuest = rt.liveQuestStates.get(accountId);
 	if (!byQuest) {
 		byQuest = new Map();
-		rt.liveQuestStates.set(token, byQuest);
+		rt.liveQuestStates.set(accountId, byQuest);
 	}
 	const prev = byQuest.get(questId) ?? {};
 	byQuest.set(questId, {
@@ -194,7 +318,7 @@ function recordLiveQuestState(rt: UserRuntime, token: string, questId: string, p
 }
 
 function clearRunningLiveStates(rt: UserRuntime) {
-	rt.activeAccountTokens.clear();
+	rt.activeAccountIds.clear();
 	for (const byQuest of rt.liveQuestStates.values()) {
 		for (const [qid, entry] of byQuest.entries()) {
 			if (entry.state === 'working' || entry.state === 'claiming' || entry.state === 'waiting') {
@@ -206,13 +330,13 @@ function clearRunningLiveStates(rt: UserRuntime) {
 
 function getLiveRunSnapshot(rt: UserRuntime) {
 	const questStates: Record<string, Record<string, LiveQuestState>> = {};
-	for (const [tok, byQuest] of rt.liveQuestStates.entries()) {
+	for (const [accId, byQuest] of rt.liveQuestStates.entries()) {
 		if (byQuest.size === 0) continue;
-		questStates[tok] = Object.fromEntries(byQuest.entries());
+		questStates[String(accId)] = Object.fromEntries(byQuest.entries());
 	}
 	return {
 		isRunning: rt.isRunning || rt.runningSingleQuests.size > 0,
-		runningTokens: Array.from(rt.activeAccountTokens),
+		runningAccountIds: Array.from(rt.activeAccountIds),
 		questStates,
 		recentLogs: rt.recentLogs,
 	};
@@ -221,13 +345,14 @@ function getLiveRunSnapshot(rt: UserRuntime) {
 function sendSSE(rt: UserRuntime, event: string, data: unknown) {
 	if (data && typeof data === 'object') {
 		const d = data as any;
-		if (event === 'quest-state' && d.token && d.questId) {
-			recordLiveQuestState(rt, d.token, d.questId, { state: d.state });
-		} else if (event === 'quest-progress' && d.token && d.questId) {
-			recordLiveQuestState(rt, d.token, d.questId, { progress: d.progress, target: d.target });
-		} else if (event === 'quests-start' && d.token && Array.isArray(d.quests)) {
+		const accId = Number(d.accountId);
+		if (event === 'quest-state' && accId && d.questId) {
+			recordLiveQuestState(rt, accId, d.questId, { state: d.state });
+		} else if (event === 'quest-progress' && accId && d.questId) {
+			recordLiveQuestState(rt, accId, d.questId, { progress: d.progress, target: d.target });
+		} else if (event === 'quests-start' && accId && Array.isArray(d.quests)) {
 			for (const q of d.quests) {
-				if (q?.id) recordLiveQuestState(rt, d.token, q.id, { state: q.state, target: q.target });
+				if (q?.id) recordLiveQuestState(rt, accId, q.id, { state: q.state, target: q.target });
 			}
 		}
 	}
@@ -279,9 +404,9 @@ function readJsonBody(req: http.IncomingMessage): Promise<any> {
 		let body = '';
 		req.on('data', (chunk) => {
 			body += chunk;
-			if (body.length > 2 * 1024 * 1024) {
+			if (body.length > 512 * 1024) {
 				req.destroy();
-				reject(new Error('Body too large'));
+				reject(new HttpError(413, 'Dữ liệu gửi lên quá lớn'));
 			}
 		});
 		req.on('end', () => {
@@ -289,7 +414,7 @@ function readJsonBody(req: http.IncomingMessage): Promise<any> {
 			try {
 				resolve(JSON.parse(body));
 			} catch {
-				reject(new Error('Invalid JSON'));
+				reject(new HttpError(400, 'JSON không hợp lệ'));
 			}
 		});
 		req.on('error', reject);
@@ -321,9 +446,6 @@ function parseCookies(header?: string): Record<string, string> {
 }
 
 function setSessionCookie(res: http.ServerResponse, req: http.IncomingMessage, sid: string | null) {
-	const isHttps =
-		String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https' ||
-		Boolean((req.socket as any)?.encrypted);
 	const parts = [
 		`${SESSION_COOKIE_NAME}=${sid ? encodeURIComponent(sid) : ''}`,
 		'HttpOnly',
@@ -331,30 +453,39 @@ function setSessionCookie(res: http.ServerResponse, req: http.IncomingMessage, s
 		'SameSite=Lax',
 		`Max-Age=${sid ? SESSION_MAX_AGE_SEC : 0}`,
 	];
-	if (isHttps) parts.push('Secure');
+	if (isRequestHttps(req)) parts.push('Secure');
 	res.setHeader('Set-Cookie', parts.join('; '));
 }
 
-function getClientIp(req: http.IncomingMessage): string {
-	const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-	return fwd || req.socket.remoteAddress || 'unknown';
+function getTrustedClientIp(req: http.IncomingMessage): string {
+	// Lấy hop cuối cùng do reverse proxy (Render) nối vào thay vì hop đầu tiên dễ bị client spoof.
+	const fwd = String(req.headers['x-forwarded-for'] || '')
+		.split(',')
+		.map((s) => s.trim())
+		.filter(Boolean);
+	if (fwd.length > 0) return fwd[fwd.length - 1];
+	return req.socket.remoteAddress || 'unknown';
 }
 
-function checkLoginRateLimit(key: string): { allowed: boolean; retryAfterSec?: number } {
+function checkThrottleMap(
+	map: Map<string, { count: number; resetAt: number }>,
+	key: string,
+	max: number
+): { allowed: boolean; retryAfterSec?: number } {
 	const now = Date.now();
-	const rec = loginAttempts.get(key);
+	const rec = map.get(key);
 	if (!rec || now >= rec.resetAt) return { allowed: true };
-	if (rec.count >= LOGIN_MAX_ATTEMPTS) {
+	if (rec.count >= max) {
 		return { allowed: false, retryAfterSec: Math.ceil((rec.resetAt - now) / 1000) };
 	}
 	return { allowed: true };
 }
 
-function recordLoginFailure(key: string) {
+function bumpThrottleMap(map: Map<string, { count: number; resetAt: number }>, key: string) {
 	const now = Date.now();
-	const rec = loginAttempts.get(key);
+	const rec = map.get(key);
 	if (!rec || now >= rec.resetAt) {
-		loginAttempts.set(key, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+		map.set(key, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
 	} else {
 		rec.count += 1;
 	}
@@ -367,16 +498,20 @@ async function resolveRequestUser(req: http.IncomingMessage): Promise<WebUser | 
 	return getSessionUser(sid);
 }
 
-async function requireOwnedToken(userId: number, rawToken: unknown): Promise<string> {
-	const token = String(rawToken || '').trim();
-	if (!token) throw new Error('Token is required');
-	const owns = await userOwnsToken(userId, token);
-	if (!owns) throw new Error('Token không thuộc tài khoản của bạn');
-	return token;
+async function requireOwnedAccount(userId: number, rawAccountId: unknown): Promise<AccountEntry> {
+	const id = Number(rawAccountId);
+	if (!Number.isInteger(id) || id <= 0) {
+		throw new HttpError(400, 'accountId không hợp lệ');
+	}
+	const acc = await getOwnedAccount(userId, id);
+	if (!acc) {
+		throw new HttpError(403, 'Tài khoản Discord không tồn tại hoặc không thuộc quyền sở hữu của bạn');
+	}
+	return acc;
 }
 
 async function fetchAccountDetails(token: string) {
-	if (!token) throw new Error('No Token provided');
+	if (!token) throw new HttpError(400, 'No Token provided');
 	const bot = new HieuTool(token);
 	const user = (await bot.rest.get('/users/@me')) as any;
 	let balance = 0;
@@ -424,14 +559,14 @@ async function fetchAccountDetails(token: string) {
 async function verifyAndAddTokens(userId: number, tokens: string[], label?: string, verify: boolean = true) {
 	const existing = await listAccounts(userId);
 	const existingSet = new Set(existing.map((a) => a.token));
-	const results: { token: string; success: boolean; error?: string; username?: string }[] = [];
+	const results: { success: boolean; error?: string; username?: string }[] = [];
 
 	for (const rawToken of tokens) {
 		const trimmed = rawToken.trim();
 		if (!trimmed) continue;
 
 		if (existingSet.has(trimmed)) {
-			results.push({ token: trimmed, success: true, username: 'Already exists' });
+			results.push({ success: true, username: 'Already exists' });
 			continue;
 		}
 
@@ -439,7 +574,7 @@ async function verifyAndAddTokens(userId: number, tokens: string[], label?: stri
 			const newLabel = label || `Account #${existingSet.size + 1}`;
 			await upsertAccount(userId, trimmed, newLabel);
 			existingSet.add(trimmed);
-			results.push({ token: trimmed, success: true, username: newLabel });
+			results.push({ success: true, username: newLabel });
 			continue;
 		}
 
@@ -449,21 +584,21 @@ async function verifyAndAddTokens(userId: number, tokens: string[], label?: stri
 			const newLabel = label || user.global_name || user.username || `Account #${existingSet.size + 1}`;
 			await upsertAccount(userId, trimmed, newLabel);
 			existingSet.add(trimmed);
-			results.push({ token: trimmed, success: true, username: user.username });
+			results.push({ success: true, username: user.username });
 		} catch (err: any) {
-			results.push({ token: trimmed, success: false, error: err?.message || 'Invalid token' });
+			results.push({ success: false, error: err?.message || 'Invalid token' });
 		}
 		await new Promise((r) => setTimeout(r, 400));
 	}
 
-	const accounts = await listAccounts(userId);
+	const accounts = (await listAccounts(userId)).map(toPublicAccount);
 	return { accounts, results };
 }
 
-async function emitLiveBalance(rt: UserRuntime, bot: HieuTool, token: string): Promise<number | null> {
+async function emitLiveBalance(rt: UserRuntime, bot: HieuTool, accountId: number): Promise<number | null> {
 	try {
 		const bal = await bot.getBalance();
-		sendSSE(rt, 'orb-update', { balance: bal.balance, token });
+		sendSSE(rt, 'orb-update', { balance: bal.balance, accountId });
 		return bal.balance;
 	} catch {
 		return null;
@@ -473,46 +608,46 @@ async function emitLiveBalance(rt: UserRuntime, bot: HieuTool, token: string): P
 function reportClaimOutcome(
 	rt: UserRuntime,
 	q: Quest,
-	token: string,
+	accountId: number,
 	outcome: ClaimRewardOutcome | null,
 	index?: number
 ) {
 	if (!outcome) {
 		broadcastLog(rt, `✔ Completed: ${q.name}`, 'info');
-		sendSSE(rt, 'quest-state', { questId: q.id, index, state: 'done', token });
+		sendSSE(rt, 'quest-state', { questId: q.id, index, state: 'done', accountId });
 		return;
 	}
 	if (outcome.ok) {
 		broadcastLog(rt, `★ Completed & Claimed: ${q.name}`, 'success');
-		sendSSE(rt, 'quest-state', { questId: q.id, index, state: 'claimed', token });
+		sendSSE(rt, 'quest-state', { questId: q.id, index, state: 'claimed', accountId });
 	} else if (outcome.status === 'captcha_required') {
 		broadcastLog(
 			rt,
 			`⚠ ${q.name}: Discord yêu cầu CAPTCHA nhưng chưa giải được — kiểm tra NoneCap key hoặc nhận quà thủ công trong ứng dụng Discord.`,
 			'warn'
 		);
-		sendSSE(rt, 'quest-state', { questId: q.id, index, state: 'captcha_required', token });
+		sendSSE(rt, 'quest-state', { questId: q.id, index, state: 'captcha_required', accountId });
 	} else if (!q.isCompleted()) {
 		broadcastLog(rt, `✖ Chưa hoàn thành ${q.name}: ${outcome.error || 'Unknown error'}`, 'error');
-		sendSSE(rt, 'quest-state', { questId: q.id, index, state: 'failed', token });
+		sendSSE(rt, 'quest-state', { questId: q.id, index, state: 'failed', accountId });
 	} else {
 		broadcastLog(
 			rt,
 			`⚠ Đã xong ${q.name} nhưng chưa nhận được quà (${outcome.status}): ${outcome.error || 'Unknown error'}`,
 			'warn'
 		);
-		sendSSE(rt, 'quest-state', { questId: q.id, index, state: 'claim_failed', token });
+		sendSSE(rt, 'quest-state', { questId: q.id, index, state: 'claim_failed', accountId });
 	}
 }
 
-async function runFarmingForToken(
+async function runFarmingForAccount(
 	rt: UserRuntime,
-	token: string,
+	account: AccountEntry,
 	mode: 'sequential' | 'parallel',
 	targetQuestId?: string
 ) {
-	const bot = new HieuTool(token);
-	rt.activeAccountTokens.add(token);
+	const bot = new HieuTool(account.token);
+	rt.activeAccountIds.add(account.id);
 	try {
 		const user = (await bot.rest.get('/users/@me')) as any;
 		broadcastLog(rt, `Connected as ${user.username} (ID: ${user.id})`, 'success');
@@ -524,7 +659,7 @@ async function runFarmingForToken(
 		try {
 			const bal = await bot.getBalance();
 			initialOrbs = bal.balance;
-			sendSSE(rt, 'orb-update', { balance: initialOrbs, token });
+			sendSSE(rt, 'orb-update', { balance: initialOrbs, accountId: account.id });
 		} catch {}
 
 		const store = await bot.loadQuests();
@@ -535,10 +670,10 @@ async function runFarmingForToken(
 				broadcastLog(rt, `Found ${claimable.length} completed unclaimed quest(s)...`, 'info');
 				for (const cq of claimable) {
 					if (!rt.isRunning) break;
-					sendSSE(rt, 'quest-state', { questId: cq.id, state: 'claiming', token });
+					sendSSE(rt, 'quest-state', { questId: cq.id, state: 'claiming', accountId: account.id });
 					const outcome = await store.grabReward(cq.id);
-					reportClaimOutcome(rt, cq, token, outcome);
-					if (outcome.ok) await emitLiveBalance(rt, bot, token);
+					reportClaimOutcome(rt, cq, account.id, outcome);
+					if (outcome.ok) await emitLiveBalance(rt, bot, account.id);
 				}
 			}
 		}
@@ -577,10 +712,10 @@ async function runFarmingForToken(
 			taskType: q.detectTaskType(),
 			state: mode === 'parallel' || idx === 0 ? 'working' : 'waiting',
 		}));
-		sendSSE(rt, 'quests-start', { quests: liveQuests, mode, token });
+		sendSSE(rt, 'quests-start', { quests: liveQuests, mode, accountId: account.id });
 
 		const runOne = async (q: Quest, i: number) => {
-			sendSSE(rt, 'quest-state', { questId: q.id, index: i, state: 'working', token });
+			sendSSE(rt, 'quest-state', { questId: q.id, index: i, state: 'working', accountId: account.id });
 			const claimOutcome = await store.execute(
 				q,
 				(progress, target) => {
@@ -590,21 +725,21 @@ async function runFarmingForToken(
 						progress,
 						target,
 						remaining: Math.max(0, target - progress),
-						token,
+						accountId: account.id,
 					});
 				},
 				(retryAfter, message) => {
 					broadcastLog(rt, `⚠ [RATE LIMIT] ${message}`, 'warn');
-					sendSSE(rt, 'rate-limit', { questId: q.id, index: i, retryAfter, message, token });
+					sendSSE(rt, 'rate-limit', { questId: q.id, index: i, retryAfter, message, accountId: account.id });
 				},
 				() => !rt.isRunning,
 				() => {
 					broadcastLog(rt, `⏳ Đang nhận quà: ${q.name}...`, 'info');
-					sendSSE(rt, 'quest-state', { questId: q.id, index: i, state: 'claiming', token });
+					sendSSE(rt, 'quest-state', { questId: q.id, index: i, state: 'claiming', accountId: account.id });
 				}
 			);
-			reportClaimOutcome(rt, q, token, claimOutcome, i);
-			if (claimOutcome?.ok) await emitLiveBalance(rt, bot, token);
+			reportClaimOutcome(rt, q, account.id, claimOutcome, i);
+			if (claimOutcome?.ok) await emitLiveBalance(rt, bot, account.id);
 		};
 
 		if (mode === 'sequential') {
@@ -614,7 +749,7 @@ async function runFarmingForToken(
 					await runOne(pending[i], i);
 				} catch (err: any) {
 					broadcastLog(rt, `✖ Failed ${pending[i].name}: ${err?.message || 'Error'}`, 'error');
-					sendSSE(rt, 'quest-state', { questId: pending[i].id, index: i, state: 'failed', token });
+					sendSSE(rt, 'quest-state', { questId: pending[i].id, index: i, state: 'failed', accountId: account.id });
 				}
 			}
 		} else {
@@ -622,7 +757,7 @@ async function runFarmingForToken(
 				pending.map((q, i) =>
 					runOne(q, i).catch((err: any) => {
 						broadcastLog(rt, `✖ Failed ${q.name}: ${err?.message || 'Error'}`, 'error');
-						sendSSE(rt, 'quest-state', { questId: q.id, index: i, state: 'failed', token });
+						sendSSE(rt, 'quest-state', { questId: q.id, index: i, state: 'failed', accountId: account.id });
 					})
 				)
 			);
@@ -632,26 +767,26 @@ async function runFarmingForToken(
 			const finalBal = await bot.getBalance();
 			const gained = finalBal.balance - initialOrbs;
 			broadcastLog(rt, `🎉 Done for ${user.username}! Orbs: ${finalBal.balance} (+${gained})`, 'success');
-			sendSSE(rt, 'orb-update', { balance: finalBal.balance, gained, token });
+			sendSSE(rt, 'orb-update', { balance: finalBal.balance, gained, accountId: account.id });
 		} catch {}
 	} catch (err: any) {
 		broadcastLog(rt, `Execution error: ${err?.message || err}`, 'error');
 		throw err;
 	} finally {
-		rt.activeAccountTokens.delete(token);
+		rt.activeAccountIds.delete(account.id);
 	}
 }
 
-async function runSingleQuest(rt: UserRuntime, token: string, questId: string) {
-	const runKey = `${token.trim()}:${questId}`;
+async function runSingleQuest(rt: UserRuntime, account: AccountEntry, questId: string) {
+	const runKey = `${account.id}:${questId}`;
 	if (rt.runningSingleQuests.has(runKey)) {
-		throw new Error('Quest is already running!');
+		throw new HttpError(409, 'Nhiệm vụ này đang chạy rồi!');
 	}
 	rt.runningSingleQuests.add(runKey);
-	rt.activeAccountTokens.add(token);
+	rt.activeAccountIds.add(account.id);
 	rt.singleRunAborted = false;
 	sendSSE(rt, 'status', { isRunning: true });
-	const bot = getOrCreateBot(rt, token);
+	const bot = getOrCreateBot(rt, account);
 
 	try {
 		const store = await bot.loadQuests();
@@ -669,7 +804,7 @@ async function runSingleQuest(rt: UserRuntime, token: string, questId: string) {
 			return;
 		}
 		broadcastLog(rt, `🚀 Bắt đầu chạy quest lẻ: ${q.name}...`, 'info');
-		sendSSE(rt, 'quest-state', { questId: q.id, state: 'working', token });
+		sendSSE(rt, 'quest-state', { questId: q.id, state: 'working', accountId: account.id });
 
 		const outcome = await store.execute(
 			q,
@@ -679,33 +814,33 @@ async function runSingleQuest(rt: UserRuntime, token: string, questId: string) {
 					progress,
 					target,
 					remaining: Math.max(0, target - progress),
-					token,
+					accountId: account.id,
 				});
 			},
 			(retryAfter, message) => {
 				broadcastLog(rt, `⚠ [RATE LIMIT] ${message}`, 'warn');
-				sendSSE(rt, 'rate-limit', { questId: q.id, retryAfter, message, token });
+				sendSSE(rt, 'rate-limit', { questId: q.id, retryAfter, message, accountId: account.id });
 			},
 			() => rt.singleRunAborted,
 			() => {
 				broadcastLog(rt, `⏳ Đang nhận quà: ${q.name}...`, 'info');
-				sendSSE(rt, 'quest-state', { questId: q.id, state: 'claiming', token });
+				sendSSE(rt, 'quest-state', { questId: q.id, state: 'claiming', accountId: account.id });
 			}
 		);
-		reportClaimOutcome(rt, q, token, outcome);
+		reportClaimOutcome(rt, q, account.id, outcome);
 
 		try {
 			const bal = await bot.getBalance();
-			sendSSE(rt, 'orb-update', { balance: bal.balance, token });
+			sendSSE(rt, 'orb-update', { balance: bal.balance, accountId: account.id });
 		} catch {}
 	} catch (err: any) {
 		broadcastLog(rt, `✖ Lỗi chạy quest ${questId}: ${err?.message || err}`, 'error');
-		sendSSE(rt, 'quest-state', { questId, state: 'failed', token });
+		sendSSE(rt, 'quest-state', { questId, state: 'failed', accountId: account.id });
 	} finally {
 		rt.runningSingleQuests.delete(runKey);
-		const stillHasSingleForToken = Array.from(rt.runningSingleQuests).some((k) => k.startsWith(`${token.trim()}:`));
-		if (!stillHasSingleForToken && !rt.isRunning) {
-			rt.activeAccountTokens.delete(token);
+		const stillHasSingle = Array.from(rt.runningSingleQuests).some((k) => k.startsWith(`${account.id}:`));
+		if (!stillHasSingle && !rt.isRunning) {
+			rt.activeAccountIds.delete(account.id);
 		}
 		if (!rt.isRunning && rt.runningSingleQuests.size === 0) {
 			clearRunningLiveStates(rt);
@@ -717,10 +852,10 @@ async function runSingleQuest(rt: UserRuntime, token: string, questId: string) {
 async function runFarmingAll(
 	rt: UserRuntime,
 	mode: 'sequential' | 'parallel',
-	targetToken?: string,
+	targetAccountId?: number,
 	targetQuestId?: string
 ) {
-	if (rt.isRunning) throw new Error('Farming is already running!');
+	if (rt.isRunning) throw new HttpError(409, 'Farming is already running!');
 	rt.isRunning = true;
 	sendSSE(rt, 'status', { isRunning: true });
 
@@ -732,7 +867,7 @@ async function runFarmingAll(
 		return;
 	}
 
-	const filtered = targetToken ? accounts.filter((a) => a.token === targetToken) : accounts;
+	const filtered = targetAccountId ? accounts.filter((a) => a.id === targetAccountId) : accounts;
 	if (filtered.length === 0) {
 		broadcastLog(rt, '⚠ Không tìm thấy tài khoản đích!', 'warn');
 		rt.isRunning = false;
@@ -747,7 +882,7 @@ async function runFarmingAll(
 			const acc = filtered[i];
 			broadcastLog(rt, `>>> Account [${i + 1}/${filtered.length}]: ${acc.label} <<<`, 'info');
 			try {
-				await runFarmingForToken(rt, acc.token, mode, targetQuestId);
+				await runFarmingForAccount(rt, acc, mode, targetQuestId);
 			} catch (err: any) {
 				broadcastLog(rt, `Error processing account ${acc.label}: ${err?.message || err}`, 'error');
 			}
@@ -761,12 +896,19 @@ async function runFarmingAll(
 }
 
 const server = http.createServer(async (req, res) => {
+	applySecurityHeaders(req, res);
+
 	const parsedUrl = new URL(req.url || '/', `http://localhost:${PORT}`);
 	const pathname = parsedUrl.pathname;
 
 	if (req.method === 'OPTIONS') {
 		res.writeHead(204);
 		res.end();
+		return;
+	}
+
+	if (req.method === 'POST' && !isSameOriginAllowed(req)) {
+		sendJson(res, 403, { success: false, error: 'Cross-origin request bị từ chối' });
 		return;
 	}
 
@@ -792,7 +934,7 @@ const server = http.createServer(async (req, res) => {
 			status: 'alive',
 			service: 'piupiu-quest-web',
 			activeRunningUsers: activeUsers,
-			db,
+			db: { configured: db.configured, connected: db.connected },
 			uptimeSec: Math.floor(process.uptime()),
 			timestamp: new Date().toISOString(),
 		});
@@ -807,6 +949,19 @@ const server = http.createServer(async (req, res) => {
 				return;
 			}
 			res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+			res.end(content);
+		});
+		return;
+	}
+
+	if (req.method === 'GET' && pathname === '/app.js') {
+		fs.readFile(PUBLIC_APP_JS_PATH, (err, content) => {
+			if (err) {
+				res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+				res.end('Not Found');
+				return;
+			}
+			res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-cache' });
 			res.end(content);
 		});
 		return;
@@ -836,20 +991,25 @@ const server = http.createServer(async (req, res) => {
 				return;
 			}
 
-			const ip = getClientIp(req);
-			const rateKey = `${ip}:${normUser}`;
-			const rl = checkLoginRateLimit(rateKey);
-			if (!rl.allowed) {
+			const ip = getTrustedClientIp(req);
+			const ipUserKey = `${ip}:${normUser}`;
+			const rlIp = checkThrottleMap(loginAttemptsByIpUser, ipUserKey, LOGIN_MAX_PER_IP_USER);
+			const rlUser = checkThrottleMap(loginAttemptsByUser, normUser, LOGIN_MAX_PER_USER);
+			if (!rlIp.allowed || !rlUser.allowed) {
+				const retry = Math.max(rlIp.retryAfterSec || 0, rlUser.retryAfterSec || 0);
 				sendJson(res, 429, {
 					success: false,
-					error: `Thử sai quá nhiều lần. Vui lòng thử lại sau ${Math.ceil((rl.retryAfterSec || 60) / 60)} phút`,
+					error: `Thử sai quá nhiều lần. Vui lòng thử lại sau ${Math.ceil(Math.max(retry, 60) / 60)} phút`,
 				});
 				return;
 			}
 
 			const found = await findUserByUsername(normUser);
-			if (!found || !verifyPassword(passStr, found.passwordHash)) {
-				recordLoginFailure(rateKey);
+			// Luôn chạy scrypt dù user không tồn tại để chống timing enumeration.
+			const passOk = verifyPassword(passStr, found ? found.passwordHash : DUMMY_PASSWORD_HASH);
+			if (!found || !passOk) {
+				bumpThrottleMap(loginAttemptsByIpUser, ipUserKey);
+				bumpThrottleMap(loginAttemptsByUser, normUser);
 				sendJson(res, 401, { success: false, error: 'Sai tên đăng nhập hoặc mật khẩu' });
 				return;
 			}
@@ -858,7 +1018,8 @@ const server = http.createServer(async (req, res) => {
 				return;
 			}
 
-			loginAttempts.delete(rateKey);
+			loginAttemptsByIpUser.delete(ipUserKey);
+			loginAttemptsByUser.delete(normUser);
 			const rawSid = await createSession(found.id, ip, String(req.headers['user-agent'] || ''));
 			setSessionCookie(res, req, rawSid);
 			sendJson(res, 200, {
@@ -866,7 +1027,12 @@ const server = http.createServer(async (req, res) => {
 				user: { id: found.id, username: found.username, role: found.role },
 			});
 		} catch (err: any) {
-			sendJson(res, 400, { success: false, error: err?.message || 'Invalid login request' });
+			if (err instanceof HttpError) {
+				sendJson(res, err.status, { success: false, error: err.message });
+			} else {
+				console.error('[Login Error]:', err?.message || err);
+				sendJson(res, 500, { success: false, error: 'Lỗi đăng nhập, vui lòng thử lại' });
+			}
 		}
 		return;
 	}
@@ -914,8 +1080,7 @@ const server = http.createServer(async (req, res) => {
 			// --- ADMIN USER MANAGEMENT ROUTES ---
 			if (pathname.startsWith('/api/admin/')) {
 				if (reqUser.role !== 'admin') {
-					sendJson(res, 403, { success: false, error: 'Chỉ quản trị viên mới có quyền thao tác mục này' });
-					return;
+					throw new HttpError(403, 'Chỉ quản trị viên mới có quyền thao tác mục này');
 				}
 				if (req.method === 'GET' && pathname === '/api/admin/users') {
 					const users = await listUsers();
@@ -932,8 +1097,8 @@ const server = http.createServer(async (req, res) => {
 				if (req.method === 'POST' && pathname === '/api/admin/users/toggle') {
 					const { id, isActive } = await readJsonBody(req);
 					const targetId = Number(id);
-					if (!Number.isInteger(targetId)) throw new Error('User ID không hợp lệ');
-					if (targetId === reqUser.id && !isActive) throw new Error('Không thể tự khóa chính mình');
+					if (!Number.isInteger(targetId)) throw new HttpError(400, 'User ID không hợp lệ');
+					if (targetId === reqUser.id && !isActive) throw new HttpError(400, 'Không thể tự khóa chính mình');
 					await setUserActive(targetId, Boolean(isActive));
 					const users = await listUsers();
 					sendJson(res, 200, { success: true, users });
@@ -942,7 +1107,7 @@ const server = http.createServer(async (req, res) => {
 				if (req.method === 'POST' && pathname === '/api/admin/users/reset-password') {
 					const { id, password } = await readJsonBody(req);
 					const targetId = Number(id);
-					if (!Number.isInteger(targetId)) throw new Error('User ID không hợp lệ');
+					if (!Number.isInteger(targetId)) throw new HttpError(400, 'User ID không hợp lệ');
 					await updateUserPassword(targetId, String(password || ''));
 					sendJson(res, 200, { success: true });
 					return;
@@ -950,8 +1115,8 @@ const server = http.createServer(async (req, res) => {
 				if (req.method === 'POST' && pathname === '/api/admin/users/delete') {
 					const { id } = await readJsonBody(req);
 					const targetId = Number(id);
-					if (!Number.isInteger(targetId)) throw new Error('User ID không hợp lệ');
-					if (targetId === reqUser.id) throw new Error('Không thể tự xóa chính mình');
+					if (!Number.isInteger(targetId)) throw new HttpError(400, 'User ID không hợp lệ');
+					if (targetId === reqUser.id) throw new HttpError(400, 'Không thể tự xóa chính mình');
 					const targetRt = userRuntimes.get(targetId);
 					if (targetRt) {
 						targetRt.isRunning = false;
@@ -966,14 +1131,14 @@ const server = http.createServer(async (req, res) => {
 			}
 
 			if (req.method === 'GET' && pathname === '/api/config') {
-				const accounts = await listAccounts(reqUser.id);
+				const accounts = (await listAccounts(reqUser.id)).map(toPublicAccount);
 				const liveState = getLiveRunSnapshot(rt);
 				sendJson(res, 200, {
 					user: { id: reqUser.id, username: reqUser.username, role: reqUser.role },
 					isRunning: liveState.isRunning,
 					liveState,
 					accounts,
-					proxy: getProxy(),
+					proxy: maskProxyUrl(getProxy()),
 					dbConfigured: isDbConfigured(),
 					nonecap: nonecapPublicState(rt),
 				});
@@ -982,10 +1147,12 @@ const server = http.createServer(async (req, res) => {
 
 			if (req.method === 'POST' && pathname === '/api/proxy') {
 				const { proxy } = await readJsonBody(req);
-				const applied = setProxy(proxy);
+				const validated = await validateProxyUrlForSsrf(proxy);
+				const applied = setProxy(validated);
 				await setSetting(userProxySettingKey(reqUser.id), applied);
-				sendSSE(rt, 'proxy-update', { proxy: applied });
-				sendJson(res, 200, { success: true, proxy: applied });
+				const masked = maskProxyUrl(applied);
+				sendSSE(rt, 'proxy-update', { proxy: masked });
+				sendJson(res, 200, { success: true, proxy: masked });
 				return;
 			}
 
@@ -997,9 +1164,9 @@ const server = http.createServer(async (req, res) => {
 						getProxy()
 					);
 					const data = (await resIp.json()) as { ip?: string };
-					sendJson(res, 200, { success: true, ip: data?.ip || null, proxy: getProxy() });
+					sendJson(res, 200, { success: true, ip: data?.ip || null, proxy: maskProxyUrl(getProxy()) });
 				} catch (err: any) {
-					sendJson(res, 200, { success: false, error: err?.message || 'Proxy connection failed', proxy: getProxy() });
+					sendJson(res, 200, { success: false, error: err?.message || 'Proxy connection failed', proxy: maskProxyUrl(getProxy()) });
 				}
 				return;
 			}
@@ -1017,6 +1184,9 @@ const server = http.createServer(async (req, res) => {
 							.split(/[\n\r,;\s]+/)
 							.map((k) => k.trim());
 				const keyList = Array.from(new Set(rawList.map((k) => k.trim()).filter(Boolean)));
+				if (keyList.length > MAX_NONECAP_KEYS_PER_BATCH) {
+					throw new HttpError(400, `Tối đa ${MAX_NONECAP_KEYS_PER_BATCH} NoneCap key mỗi lần lưu`);
+				}
 
 				const existing = new Map(getNonecapKeyPool().map((e) => [e.key, e]));
 				const entries: NonecapKeyEntry[] = [];
@@ -1083,7 +1253,7 @@ const server = http.createServer(async (req, res) => {
 				const entries = getNonecapKeyPool();
 				const idx = Number(index);
 				if (!Number.isInteger(idx) || idx < 0 || idx >= entries.length) {
-					throw new Error('Key index không hợp lệ');
+					throw new HttpError(400, 'Key index không hợp lệ');
 				}
 				const [removed] = entries.splice(idx, 1);
 				await persistUserNonecapKeys(rt, entries);
@@ -1096,11 +1266,11 @@ const server = http.createServer(async (req, res) => {
 
 			if (req.method === 'POST' && pathname === '/api/auth/login') {
 				const { login, password, label } = await readJsonBody(req);
-				if (!login || !password) throw new Error('Vui lòng nhập đầy đủ Email/SĐT và Mật khẩu');
+				if (!login || !password) throw new HttpError(400, 'Vui lòng nhập đầy đủ Email/SĐT và Mật khẩu');
 				const resLogin = await loginDiscordAccount(String(login), String(password));
 				if (resLogin.ok && resLogin.token) {
 					const { accounts, results } = await verifyAndAddTokens(reqUser.id, [resLogin.token], label, true);
-					sendJson(res, 200, { success: true, token: resLogin.token, accounts, results });
+					sendJson(res, 200, { success: true, accounts, results });
 					return;
 				}
 				if (resLogin.status === 'mfa_required') {
@@ -1125,7 +1295,7 @@ const server = http.createServer(async (req, res) => {
 
 			if (req.method === 'POST' && pathname === '/api/auth/mfa/sms/send') {
 				const { ticket } = await readJsonBody(req);
-				if (!ticket) throw new Error('Thiếu ticket 2FA');
+				if (!ticket) throw new HttpError(400, 'Thiếu ticket 2FA');
 				const resSms = await sendDiscordMfaSms(String(ticket));
 				if (resSms.ok) {
 					sendJson(res, 200, { success: true, phone: resSms.phone || null });
@@ -1137,7 +1307,7 @@ const server = http.createServer(async (req, res) => {
 
 			if (req.method === 'POST' && pathname === '/api/auth/mfa') {
 				const { code, ticket, mfaType, loginInstanceId, label } = await readJsonBody(req);
-				if (!code || !ticket) throw new Error('Thiếu mã 2FA hoặc ticket');
+				if (!code || !ticket) throw new HttpError(400, 'Thiếu mã 2FA hoặc ticket');
 				const resMfa = await submitDiscordMfa({
 					code: String(code),
 					ticket: String(ticket),
@@ -1146,7 +1316,7 @@ const server = http.createServer(async (req, res) => {
 				});
 				if (resMfa.ok && resMfa.token) {
 					const { accounts, results } = await verifyAndAddTokens(reqUser.id, [resMfa.token], label, true);
-					sendJson(res, 200, { success: true, token: resMfa.token, accounts, results });
+					sendJson(res, 200, { success: true, accounts, results });
 					return;
 				}
 				sendJson(res, 400, { success: false, error: resMfa.error || 'Mã 2FA không đúng' });
@@ -1154,63 +1324,66 @@ const server = http.createServer(async (req, res) => {
 			}
 
 			if (req.method === 'GET' && pathname === '/api/accounts') {
-				const accounts = await listAccounts(reqUser.id);
+				const accounts = (await listAccounts(reqUser.id)).map(toPublicAccount);
 				sendJson(res, 200, { success: true, accounts });
 				return;
 			}
 
 			if (req.method === 'POST' && pathname === '/api/accounts/add') {
 				const { token, label, verify } = await readJsonBody(req);
-				if (!token) throw new Error('Token is required');
+				if (!token) throw new HttpError(400, 'Token is required');
 				const tokenList = Array.isArray(token)
 					? token.map((t) => String(t).trim()).filter(Boolean)
 					: String(token)
 							.split(/[\n\r,;\s]+/)
 							.map((t) => t.trim())
 							.filter(Boolean);
-				if (tokenList.length === 0) throw new Error('No valid tokens found in input');
+				if (tokenList.length === 0) throw new HttpError(400, 'Không tìm thấy token hợp lệ');
+				if (tokenList.length > MAX_TOKENS_PER_BATCH) {
+					throw new HttpError(400, `Tối đa ${MAX_TOKENS_PER_BATCH} Discord token mỗi lần thêm`);
+				}
 				const { accounts, results } = await verifyAndAddTokens(reqUser.id, tokenList, label, verify !== false);
 				sendJson(res, 200, { success: true, accounts, results });
 				return;
 			}
 
 			if (req.method === 'POST' && pathname === '/api/accounts/delete') {
-				const { token } = await readJsonBody(req);
-				const owned = await requireOwnedToken(reqUser.id, token);
-				await deleteAccount(reqUser.id, owned);
-				rt.botPoolByToken.delete(owned);
-				const accounts = await listAccounts(reqUser.id);
+				const { accountId } = await readJsonBody(req);
+				const owned = await requireOwnedAccount(reqUser.id, accountId);
+				await deleteAccountById(reqUser.id, owned.id);
+				rt.botPoolByAccountId.delete(owned.id);
+				const accounts = (await listAccounts(reqUser.id)).map(toPublicAccount);
 				sendJson(res, 200, { success: true, accounts });
 				return;
 			}
 
 			if (req.method === 'POST' && pathname === '/api/account-info') {
-				const { token } = await readJsonBody(req);
-				const owned = await requireOwnedToken(reqUser.id, token);
-				const data = await fetchAccountDetails(owned);
+				const { accountId } = await readJsonBody(req);
+				const owned = await requireOwnedAccount(reqUser.id, accountId);
+				const data = await fetchAccountDetails(owned.token);
 				sendJson(res, 200, { success: true, data });
 				return;
 			}
 
 			if (req.method === 'POST' && pathname === '/api/claim-quest') {
-				const { token, questId } = await readJsonBody(req);
-				if (!questId) throw new Error('token and questId are required');
-				const owned = await requireOwnedToken(reqUser.id, token);
-				const bot = new HieuTool(owned);
+				const { accountId, questId } = await readJsonBody(req);
+				if (!questId) throw new HttpError(400, 'accountId and questId are required');
+				const owned = await requireOwnedAccount(reqUser.id, accountId);
+				const bot = new HieuTool(owned.token);
 				const store = await bot.loadQuests();
 				const quest = store.find(String(questId));
-				if (!quest) throw new Error(`Quest ${questId} not found`);
+				if (!quest) throw new HttpError(404, `Quest ${questId} not found`);
 				const outcome = await store.grabReward(String(questId));
-				const balance = outcome.ok ? await emitLiveBalance(rt, bot, owned) : null;
+				const balance = outcome.ok ? await emitLiveBalance(rt, bot, owned.id) : null;
 				sendJson(res, 200, { success: outcome.ok, outcome, balance });
 				return;
 			}
 
 			if (req.method === 'POST' && pathname === '/api/run') {
-				const { mode, targetToken, targetQuestId } = await readJsonBody(req);
+				const { mode, targetAccountId, targetQuestId } = await readJsonBody(req);
 				if (targetQuestId) {
-					const owned = await requireOwnedToken(reqUser.id, targetToken);
-					const runKey = `${owned}:${targetQuestId}`;
+					const owned = await requireOwnedAccount(reqUser.id, targetAccountId);
+					const runKey = `${owned.id}:${targetQuestId}`;
 					if (rt.runningSingleQuests.has(runKey)) {
 						sendJson(res, 409, { success: false, error: 'Nhiệm vụ này đang chạy rồi!' });
 						return;
@@ -1227,7 +1400,10 @@ const server = http.createServer(async (req, res) => {
 					sendJson(res, 409, { success: false, error: 'Farming is already running!' });
 					return;
 				}
-				const ownedTarget = targetToken ? await requireOwnedToken(reqUser.id, targetToken) : undefined;
+				const ownedTarget =
+					targetAccountId !== undefined && targetAccountId !== null && targetAccountId !== ''
+						? (await requireOwnedAccount(reqUser.id, targetAccountId)).id
+						: undefined;
 				runWithEngineContext(rt.engineCtx, () =>
 					runFarmingAll(
 						rt,
@@ -1255,7 +1431,21 @@ const server = http.createServer(async (req, res) => {
 			res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
 			res.end('Not Found');
 		} catch (err: any) {
-			sendJson(res, 400, { success: false, error: err?.message || 'Request failed' });
+			if (err instanceof HttpError) {
+				sendJson(res, err.status, { success: false, error: err.message });
+			} else {
+				const msg = String(err?.message || '');
+				// Chỉ trả trực tiếp các lỗi validation quen thuộc từ db.ts (username/mật khẩu), ẩn lỗi nội bộ SQL.
+				const isSafeValidation =
+					msg.startsWith('Username ') || msg.startsWith('Mật khẩu ');
+				if (!isSafeValidation) {
+					console.error(`[API Error][${pathname}]:`, err?.message || err);
+				}
+				sendJson(res, isSafeValidation ? 400 : 500, {
+					success: false,
+					error: isSafeValidation ? msg : 'Yêu cầu thất bại, vui lòng thử lại',
+				});
+			}
 		}
 	});
 });
