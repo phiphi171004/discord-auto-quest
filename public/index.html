@@ -882,6 +882,37 @@ body.auth-locked #auth-screen {
   margin-bottom: 10px;
   font-family: 'Share Tech Mono', monospace;
 }
+
+/* ADMIN NAV TABS */
+.nav-tabs {
+  display: none;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+  padding: 6px;
+  background: rgba(10, 17, 30, 0.82);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.nav-tab {
+  appearance: none;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-2);
+  padding: 8px 16px;
+  border-radius: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.18s ease;
+}
+.nav-tab:hover { color: var(--text-1); background: rgba(255, 255, 255, 0.04); }
+.nav-tab.active {
+  color: var(--cyan);
+  background: rgba(0, 229, 255, 0.1);
+  border-color: rgba(0, 229, 255, 0.38);
+  box-shadow: 0 0 14px rgba(0, 229, 255, 0.14);
+}
 </style>
 </head>
 <body>
@@ -928,29 +959,39 @@ body.auth-locked #auth-screen {
 </header>
 
 <main>
-  <!-- ADMIN USER MANAGEMENT (ADMIN ONLY) -->
-  <section class="card" id="admin-users-card" style="display:none;">
-    <div class="card-title">
-      <span>Quản lý người dùng (Admin)</span>
-      <button class="btn btn-sm btn-cyan" data-action="load-admin-users">↻ Làm mới</button>
-    </div>
-    <form class="row" id="form-admin-create-user" style="margin-bottom:12px;">
-      <input id="new-user-name" style="max-width:210px;" placeholder="Username (vd: user1)" required>
-      <input id="new-user-pass" type="password" style="max-width:210px;" placeholder="Mật khẩu (>= 6 ký tự)" required>
-      <select id="new-user-role" style="width:auto; min-width:130px;">
-        <option value="user">Role: User</option>
-        <option value="admin">Role: Admin</option>
-      </select>
-      <button type="submit" class="btn btn-green">+ Tạo tài khoản</button>
-    </form>
-    <div class="table-scroll">
-      <table>
-        <thead><tr><th>ID</th><th>Username</th><th>Vai trò</th><th>Trạng thái</th><th>Acc Discord</th><th>Hành động</th></tr></thead>
-        <tbody id="admin-users-tbody"></tbody>
-      </table>
-    </div>
-  </section>
+  <!-- ADMIN NAVIGATION TABS (ADMIN ONLY) -->
+  <nav class="nav-tabs" id="admin-nav-tabs">
+    <button type="button" class="nav-tab active" data-action="switch-tab" data-tab="quests">⚡ Bảng điều khiển Quest</button>
+    <button type="button" class="nav-tab" data-action="switch-tab" data-tab="admin">👥 Quản lý người dùng</button>
+  </nav>
 
+  <!-- TAB: ADMIN USER MANAGEMENT -->
+  <div id="tab-admin" style="display:none;">
+    <section class="card" id="admin-users-card">
+      <div class="card-title">
+        <span>Quản lý người dùng (Admin)</span>
+        <button class="btn btn-sm btn-cyan" data-action="load-admin-users">↻ Làm mới</button>
+      </div>
+      <form class="row" id="form-admin-create-user" style="margin-bottom:12px;">
+        <input id="new-user-name" style="max-width:210px;" placeholder="Username (vd: user1)" required>
+        <input id="new-user-pass" type="password" style="max-width:210px;" placeholder="Mật khẩu (>= 6 ký tự)" required>
+        <select id="new-user-role" style="width:auto; min-width:130px;">
+          <option value="user">Role: User</option>
+          <option value="admin">Role: Admin</option>
+        </select>
+        <button type="submit" class="btn btn-green">+ Tạo tài khoản</button>
+      </form>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>ID</th><th>Username</th><th>Vai trò</th><th>Trạng thái</th><th>Acc Discord</th><th>Hành động</th></tr></thead>
+          <tbody id="admin-users-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <!-- TAB: QUEST WORKSPACE -->
+  <div id="tab-quests">
   <!-- USER PROXY -->
   <section class="card">
     <div class="card-title">
@@ -1013,6 +1054,7 @@ body.auth-locked #auth-screen {
     </div>
     <div id="log-box" class="logs"></div>
   </section>
+  </div>
 </main>
 
 <!-- MODAL: ADD TOKEN -->

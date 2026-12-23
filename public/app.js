@@ -160,21 +160,35 @@ function updateProxyBadge(proxy) {
   }
 }
 
+function switchTab(tab) {
+  const isAdminTab = tab === 'admin' && currentUser?.role === 'admin';
+  const qEl = document.getElementById('tab-quests');
+  const aEl = document.getElementById('tab-admin');
+  if (qEl) qEl.style.display = isAdminTab ? 'none' : 'block';
+  if (aEl) aEl.style.display = isAdminTab ? 'block' : 'none';
+  document.querySelectorAll('#admin-nav-tabs .nav-tab').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.tab === (isAdminTab ? 'admin' : 'quests'));
+  });
+  if (isAdminTab) loadAdminUsers();
+}
+
 function applyCurrentUser(u) {
   currentUser = u || null;
   const chip = document.getElementById('stat-user-chip');
   const label = document.getElementById('stat-user');
-  const adminCard = document.getElementById('admin-users-card');
+  const navTabs = document.getElementById('admin-nav-tabs');
   const logoutBtn = document.getElementById('btn-logout');
   if (currentUser) {
     if (chip) chip.style.display = 'inline-flex';
     if (label) label.textContent = currentUser.role === 'admin' ? `${currentUser.username} (ADMIN)` : currentUser.username;
     if (logoutBtn) logoutBtn.style.display = 'inline-flex';
-    if (adminCard) adminCard.style.display = currentUser.role === 'admin' ? 'block' : 'none';
+    if (navTabs) navTabs.style.display = currentUser.role === 'admin' ? 'flex' : 'none';
+    if (currentUser.role !== 'admin') switchTab('quests');
   } else {
     if (chip) chip.style.display = 'none';
     if (logoutBtn) logoutBtn.style.display = 'none';
-    if (adminCard) adminCard.style.display = 'none';
+    if (navTabs) navTabs.style.display = 'none';
+    switchTab('quests');
   }
 }
 
@@ -1159,6 +1173,7 @@ document.addEventListener('click', (e) => {
   if (!el) return;
   const action = el.dataset.action;
   switch (action) {
+    case 'switch-tab': switchTab(el.dataset.tab); break;
     case 'toggle-web-auth-pass': toggleWebAuthPass(); break;
     case 'logout': logoutWebAuth(); break;
     case 'load-admin-users': loadAdminUsers(); break;
