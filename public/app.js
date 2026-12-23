@@ -459,7 +459,11 @@ async function bootstrapDashboard() {
     updateProxyBadge(cfg.proxy);
     updateNonecapBadge(cfg.nonecap || {});
     connectSSE();
-    testProxyIp(true);
+    if (cfg.proxy) {
+      testProxyIp(true);
+    } else {
+      document.getElementById('stat-ip').textContent = 'CHƯA GẮN PROXY';
+    }
     if (currentUser?.role === 'admin') loadAdminUsers();
     await reloadAllAccounts();
   } catch (err) {
@@ -640,8 +644,8 @@ async function clearProxy() {
     await api('/api/proxy', { method: 'POST', body: JSON.stringify({ proxy: '' }) });
     document.getElementById('proxy-input').value = '';
     updateProxyBadge(null);
-    notify('Đã xóa proxy và chuyển về Direct IP', 'info');
-    await testProxyIp(true);
+    document.getElementById('stat-ip').textContent = 'CHƯA GẮN PROXY';
+    notify('Đã xóa proxy riêng', 'info');
   } catch (err) {
     notify(err.message, 'error');
   }
@@ -650,9 +654,14 @@ async function clearProxy() {
 async function testProxyIp(silent = false) {
   try {
     const res = await api('/api/proxy/ip');
+    if (res.direct) {
+      document.getElementById('stat-ip').textContent = 'CHƯA GẮN PROXY';
+      if (!silent) notify('Bạn chưa gắn proxy nên không kiểm tra IP trực tiếp của server', 'info', 'Chưa có Proxy');
+      return;
+    }
     if (res.success && res.ip) {
       document.getElementById('stat-ip').textContent = res.ip;
-      if (!silent) notify('Outbound IP hiện tại: ' + res.ip, 'success', 'Kết nối thành công');
+      if (!silent) notify('Outbound IP qua proxy: ' + res.ip, 'success', 'Kết nối thành công');
     } else {
       document.getElementById('stat-ip').textContent = 'LỖI PROXY';
       if (!silent) notify(res.error || 'Không kết nối được qua proxy', 'error', 'Proxy lỗi');

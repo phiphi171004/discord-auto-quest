@@ -1157,16 +1157,21 @@ const server = http.createServer(async (req, res) => {
 			}
 
 			if (req.method === 'GET' && pathname === '/api/proxy/ip') {
+				const currentProxy = getProxy();
+				if (!currentProxy) {
+					sendJson(res, 200, { success: true, direct: true, ip: null, proxy: null });
+					return;
+				}
 				try {
 					const resIp = await fetchWithProxyTransport(
 						'https://api.ipify.org?format=json',
 						{ method: 'GET', signal: AbortSignal.timeout(8000) } as any,
-						getProxy()
+						currentProxy
 					);
 					const data = (await resIp.json()) as { ip?: string };
-					sendJson(res, 200, { success: true, ip: data?.ip || null, proxy: maskProxyUrl(getProxy()) });
+					sendJson(res, 200, { success: true, direct: false, ip: data?.ip || null, proxy: maskProxyUrl(currentProxy) });
 				} catch (err: any) {
-					sendJson(res, 200, { success: false, error: err?.message || 'Proxy connection failed', proxy: maskProxyUrl(getProxy()) });
+					sendJson(res, 200, { success: false, direct: false, error: err?.message || 'Proxy connection failed', proxy: maskProxyUrl(currentProxy) });
 				}
 				return;
 			}
