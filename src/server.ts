@@ -1163,32 +1163,47 @@ const server = http.createServer(async (req, res) => {
 					return;
 				}
 				try {
+					const regionNames = new Intl.DisplayNames(['en'], { type: 'region' });
 					let country: string | null = null;
 					let countryCode: string | null = null;
+					let lastErr: any = null;
+
+					// Ưu tiên Cloudflare /cdn-cgi/trace: nhanh, không giới hạn rate-limit, chỉ trả mã quốc gia loc=XX.
 					try {
 						const r1 = await fetchWithProxyTransport(
-							'https://ipwho.is/',
-							{ method: 'GET', signal: AbortSignal.timeout(8000) } as any,
+							'https://www.cloudflare.com/cdn-cgi/trace',
+							{ method: 'GET', signal: AbortSignal.timeout(10_000) } as any,
 							currentProxy
 						);
-						const d1 = (await r1.json()) as { success?: boolean; country?: string; country_code?: string };
-						if (d1?.country || d1?.country_code) {
-							country = d1.country || null;
-							countryCode = d1.country_code || null;
+						const txt = await r1.text();
+						const m = txt.match(/^loc=([A-Z]{2})$/m);
+						if (m?.[1]) {
+							countryCode = m[1];
+							country = regionNames.of(countryCode) || countryCode;
 						}
-					} catch {}
-					if (!country && !countryCode) {
-						const r2 = await fetchWithProxyTransport(
-							'https://ipapi.co/json/',
-							{ method: 'GET', signal: AbortSignal.timeout(8000) } as any,
-							currentProxy
-						);
-						const d2 = (await r2.json()) as { country_name?: string; country_code?: string };
-						country = d2?.country_name || null;
-						countryCode = d2?.country_code || null;
+					} catch (e: any) {
+						lastErr = e;
 					}
+
+					if (!countryCode) {
+						try {
+							const r2 = await fetchWithProxyTransport(
+								'https://ipwho.is/',
+								{ method: 'GET', signal: AbortSignal.timeout(10_000) } as any,
+								currentProxy
+							);
+							const d2 = (await r2.json()) as { country?: string; country_code?: string };
+							if (d2?.country_code || d2?.country) {
+								countryCode = d2.country_code || null;
+								country = d2.country || (countryCode ? regionNames.of(countryCode) || countryCode : null);
+							}
+						} catch (e: any) {
+							lastErr = e;
+						}
+					}
+
 					if (!country && !countryCode) {
-						throw new Error('Không xác định được quốc gia của proxy');
+						throw lastErr || new Error('Không xác định được quốc gia của proxy');
 					}
 					sendJson(res, 200, {
 						success: true,
@@ -1198,6 +1213,7 @@ const server = http.createServer(async (req, res) => {
 						proxy: maskProxyUrl(currentProxy),
 					});
 				} catch (err: any) {
+					console.warn(`[Proxy/Region][u:${reqUser.id}]:`, err?.message || err);
 					sendJson(res, 200, {
 						success: false,
 						direct: false,
