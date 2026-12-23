@@ -948,7 +948,10 @@ const server = http.createServer(async (req, res) => {
 				res.end('UI not found');
 				return;
 			}
-			res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+			res.writeHead(200, {
+				'Content-Type': 'text/html; charset=utf-8',
+				'Cache-Control': 'no-store, no-cache, must-revalidate',
+			});
 			res.end(content);
 		});
 		return;
@@ -961,7 +964,10 @@ const server = http.createServer(async (req, res) => {
 				res.end('Not Found');
 				return;
 			}
-			res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-cache' });
+			res.writeHead(200, {
+				'Content-Type': 'application/javascript; charset=utf-8',
+				'Cache-Control': 'no-store, no-cache, must-revalidate',
+			});
 			res.end(content);
 		});
 		return;
