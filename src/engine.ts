@@ -1,5 +1,6 @@
 import dns from 'node:dns';
 dns.setDefaultResultOrder('ipv4first');
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { Client, APIGatewayBotInfo } from '@discordjs/core';
 import type { RequestInit } from 'undici';
@@ -65,18 +66,38 @@ function isLocalProxy(proxyUrl: string): boolean {
 
 let activeProxyUrl: string | null =
 	normalizeProxyUrl(process.env.PROXY || process.env.HTTP_PROXY || process.env.HTTPS_PROXY) ?? null;
-let cachedHttpClient: Impit | null = null;
-let cachedHttpProxy: string | null = null;
+const httpClientCache = new Map<string, Impit>();
+
+export interface EngineUserContext {
+	proxyUrl: string | null;
+	nonecapKeys: NonecapKeyEntry[];
+	nonecapCursor: number;
+	onLog?: (message: string, type: 'info' | 'warn' | 'error') => void;
+	onNonecapChange?: () => void;
+}
+
+const engineContext = new AsyncLocalStorage<EngineUserContext>();
+
+export function runWithEngineContext<T>(ctx: EngineUserContext, fn: () => T): T {
+	return engineContext.run(ctx, fn);
+}
 
 export function getProxy(): string | null {
-	return activeProxyUrl;
+	const store = engineContext.getStore();
+	return store ? store.proxyUrl : activeProxyUrl;
 }
 
 function getHttpClient(proxyUrl: string | null): Impit {
-	if (cachedHttpClient && cachedHttpProxy === proxyUrl) return cachedHttpClient;
-	cachedHttpClient = createHttpClient(proxyUrl);
-	cachedHttpProxy = proxyUrl;
-	return cachedHttpClient;
+	const key = proxyUrl ?? '__direct__';
+	const existing = httpClientCache.get(key);
+	if (existing) return existing;
+	const created = createHttpClient(proxyUrl);
+	if (httpClientCache.size >= 32) {
+		const oldestKey = httpClientCache.keys().next().value;
+		if (oldestKey !== undefined) httpClientCache.delete(oldestKey);
+	}
+	httpClientCache.set(key, created);
+	return created;
 }
 
 export type Snowflake = string;
@@ -350,10 +371,13 @@ function buildCookieHeader(): string {
 
 export function setProxy(proxyUrl?: string | null): string | null {
 	const normalized = normalizeProxyUrl(proxyUrl) ?? null;
+	const store = engineContext.getStore();
+	if (store) {
+		store.proxyUrl = normalized;
+		return store.proxyUrl;
+	}
 	if (normalized !== activeProxyUrl) {
 		activeProxyUrl = normalized;
-		cachedHttpClient = null;
-		cachedHttpProxy = null;
 		clientFingerprint = null;
 		clientInstallationId = null;
 		cookieJar.clear();
@@ -364,7 +388,7 @@ export function setProxy(proxyUrl?: string | null): string | null {
 export async function fetchWithProxyTransport(
 	url: string,
 	init: RequestInit = {},
-	proxyUrl: string | null = activeProxyUrl
+	proxyUrl: string | null = getProxy()
 ): Promise<ResponseLike> {
 	const client = getHttpClient(proxyUrl);
 	// Impit không dùng dispatcher của undici.
@@ -392,7 +416,7 @@ export async function ensureClientSession(): Promise<void> {
 						'X-Installation-ID': INSTALLATION_ID,
 					},
 				},
-				activeProxyUrl
+				getProxy()
 			);
 			updateCookiesFromResponse(res);
 			if ((res as any).ok) {
@@ -624,7 +648,7 @@ async function patchedFetch(url: string, init: RequestInit): Promise<ResponseLik
 		init.headers = h;
 	}
 
-	const res = await fetchWithProxyTransport(url, init, activeProxyUrl);
+	const res = await fetchWithProxyTransport(url, init, getProxy());
 	updateCookiesFromResponse(res);
 	return res;
 }
@@ -726,25 +750,23 @@ export function onNonecapPoolChange(listener: (() => void) | null) {
 }
 
 function notifyNonecapPoolChange() {
-	if (!nonecapPoolChangeListener) return;
+	const cb = engineContext.getStore()?.onNonecapChange ?? nonecapPoolChangeListener;
+	if (!cb) return;
 	try {
-		nonecapPoolChangeListener();
+		cb();
 	} catch {}
 }
 
 function engineLog(message: string, type: 'info' | 'warn' | 'error' = 'info') {
-	if (!engineLogHandler) return;
+	const cb = engineContext.getStore()?.onLog ?? engineLogHandler;
+	if (!cb) return;
 	try {
-		engineLogHandler(message, type);
+		cb(message, type);
 	} catch {}
 }
 
-export function getNonecapKeyPool(): NonecapKeyEntry[] {
-	return nonecapKeyPool.map((e) => ({ ...e }));
-}
-
-export function setNonecapKeyPool(entries: NonecapKeyEntry[]) {
-	nonecapKeyPool = entries
+function normalizeNonecapEntries(entries: NonecapKeyEntry[]): NonecapKeyEntry[] {
+	return entries
 		.map(
 			(e): NonecapKeyEntry => ({
 				key: String(e.key || '').trim(),
@@ -760,10 +782,30 @@ export function setNonecapKeyPool(entries: NonecapKeyEntry[]) {
 			})
 		)
 		.filter((e) => Boolean(e.key));
+}
+
+export function getNonecapKeyPool(): NonecapKeyEntry[] {
+	const list = engineContext.getStore()?.nonecapKeys ?? nonecapKeyPool;
+	return list.map((e) => ({ ...e }));
+}
+
+export function setNonecapKeyPool(entries: NonecapKeyEntry[]) {
+	const normalized = normalizeNonecapEntries(entries);
+	const store = engineContext.getStore();
+	if (store) {
+		store.nonecapKeys = normalized;
+		if (store.nonecapCursor >= store.nonecapKeys.length) store.nonecapCursor = 0;
+		return;
+	}
+	nonecapKeyPool = normalized;
 	if (nonecapRotationCursor >= nonecapKeyPool.length) nonecapRotationCursor = 0;
 }
 
 export function hasNonecapKey(): boolean {
+	const store = engineContext.getStore();
+	if (store) {
+		return store.nonecapKeys.some((e) => e.status === 'active');
+	}
 	return Boolean((process.env.NONECAP_KEY || '').trim()) || nonecapKeyPool.some((e) => e.status === 'active');
 }
 
@@ -851,9 +893,10 @@ export async function solveCaptcha(captcha: CaptchaChallengeInfo, nonecapKey: st
 	const nc = new NoneCap({ apiKey: nonecapKey });
 	const type = captcha.service === 'hcaptcha_enterprise' ? 'hcaptcha_enterprise' : 'hcaptcha';
 	const deadline = Date.now() + CAPTCHA_SOLVE_TIMEOUT_MS;
+	const currentProxy = getProxy();
 	const rawNonecapProxy =
 		normalizeProxyUrl(process.env.NONECAP_PROXY) ||
-		(activeProxyUrl && !isLocalProxy(activeProxyUrl) ? activeProxyUrl : undefined);
+		(currentProxy && !isLocalProxy(currentProxy) ? currentProxy : undefined);
 	engineLog(
 		`[NoneCap] Giải ${type} (sitekey=${sitekey}) qua proxy ${rawNonecapProxy ? maskProxyUrl(rawNonecapProxy) : 'không (IP NoneCap)'}`,
 		'info'
@@ -902,29 +945,35 @@ export async function solveCaptchaWithPool(
 	captcha: CaptchaChallengeInfo,
 	fallbackKey?: string | null
 ): Promise<CaptchaSolveResult> {
-	const activeEntries = nonecapKeyPool.filter((e) => e.status === 'active');
+	const store = engineContext.getStore();
+	const pool = store ? store.nonecapKeys : nonecapKeyPool;
+	const activeEntries = pool.filter((e) => e.status === 'active');
 
-	// Pool rỗng thì dùng key từ env (NONECAP_KEY) như một entry tạm.
+	// Pool rỗng: chỉ dùng env NONECAP_KEY khi không ở chế độ multi-user (không có store).
 	if (activeEntries.length === 0) {
-		if (nonecapKeyPool.length > 0) {
+		if (pool.length > 0) {
 			throw new Error('Tất cả NoneCap key trong danh sách đều đã hết quota hoặc bị lỗi');
 		}
-		const envKey = (fallbackKey || process.env.NONECAP_KEY || '').trim();
+		const envKey = store ? '' : (fallbackKey || process.env.NONECAP_KEY || '').trim();
 		if (!envKey) {
 			throw new Error('Chưa cấu hình NoneCap API key nào');
 		}
 		return solveCaptcha(captcha, envKey);
 	}
 
-	const total = nonecapKeyPool.length;
-	const startCursor = nonecapRotationCursor;
+	const total = pool.length;
+	const startCursor = store ? store.nonecapCursor : nonecapRotationCursor;
+	const setCursor = (next: number) => {
+		if (store) store.nonecapCursor = next;
+		else nonecapRotationCursor = next;
+	};
 	let tried = 0;
 	let lastErr: any = null;
 
 	while (tried < total) {
 		const idx = (startCursor + tried) % total;
 		tried++;
-		const entry = nonecapKeyPool[idx];
+		const entry = pool[idx];
 		if (!entry || entry.status !== 'active') continue;
 
 		engineLog(`[NoneCap] Dùng key #${idx + 1} (${maskNonecapKey(entry.key)}) để giải captcha...`, 'info');
@@ -933,7 +982,7 @@ export async function solveCaptchaWithPool(
 			entry.usedCount = (entry.usedCount || 0) + 1;
 			entry.lastError = null;
 			entry.updatedAt = new Date().toISOString();
-			nonecapRotationCursor = (idx + 1) % total;
+			setCursor((idx + 1) % total);
 			// Cập nhật ngầm số dư credit mới nhất từ /v1/me
 			new NoneCap({ apiKey: entry.key })
 				.me({ signal: AbortSignal.timeout(NONECAP_ME_TIMEOUT_MS) })
@@ -955,7 +1004,7 @@ export async function solveCaptchaWithPool(
 				entry.status = 'exhausted';
 				entry.lastError = err?.message || 'Hết quota / credits';
 				entry.updatedAt = new Date().toISOString();
-				nonecapRotationCursor = (idx + 1) % total;
+				setCursor((idx + 1) % total);
 				notifyNonecapPoolChange();
 				continue;
 			}
@@ -964,7 +1013,7 @@ export async function solveCaptchaWithPool(
 				entry.status = 'invalid';
 				entry.lastError = err?.message || 'Key không hợp lệ hoặc bị khóa';
 				entry.updatedAt = new Date().toISOString();
-				nonecapRotationCursor = (idx + 1) % total;
+				setCursor((idx + 1) % total);
 				notifyNonecapPoolChange();
 				continue;
 			}
@@ -999,7 +1048,7 @@ export async function loginDiscordAccount(login: string, password: string): Prom
 				headers,
 				body: JSON.stringify(payload),
 			},
-			activeProxyUrl
+			getProxy()
 		);
 		updateCookiesFromResponse(res);
 
@@ -1082,7 +1131,7 @@ export async function sendDiscordMfaSms(ticket: string): Promise<{ ok: boolean; 
 			headers: buildAuthHeaders(),
 			body: JSON.stringify({ ticket }),
 		},
-		activeProxyUrl
+		getProxy()
 	);
 	updateCookiesFromResponse(res);
 
@@ -1123,7 +1172,7 @@ export async function submitDiscordMfa(params: {
 				login_instance_id: params.loginInstanceId ?? null,
 			}),
 		},
-		activeProxyUrl
+		getProxy()
 	);
 	updateCookiesFromResponse(res);
 

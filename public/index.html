@@ -895,11 +895,14 @@ body.auth-locked #auth-screen {
       <div class="auth-icon">🔐</div>
       <div>
         <div class="auth-title">PIU~PIU CLOUD</div>
-        <div class="auth-sub">Nhập mật khẩu quản trị để truy cập bảng điều khiển</div>
+        <div class="auth-sub">Đăng nhập tài khoản riêng để quản lý Discord Quest</div>
       </div>
     </div>
     <div class="auth-pass-wrap">
-      <input id="web-auth-pass" type="password" autocomplete="current-password" placeholder="Mật khẩu truy cập..." required>
+      <input id="web-auth-user" type="text" autocomplete="username" placeholder="Tên đăng nhập..." required>
+    </div>
+    <div class="auth-pass-wrap">
+      <input id="web-auth-pass" type="password" autocomplete="current-password" placeholder="Mật khẩu..." required>
       <button type="button" class="auth-eye-btn" onclick="toggleWebAuthPass()" title="Hiện / ẩn mật khẩu">👁</button>
     </div>
     <div class="auth-err" id="web-auth-err"></div>
@@ -915,6 +918,7 @@ body.auth-locked #auth-screen {
     <span class="live-pill" id="live-pill"><span class="live-dot"></span><span id="live-text">ONLINE</span></span>
   </div>
   <div class="stats">
+    <div class="stat-chip" id="stat-user-chip" style="display:none;">USER:<strong id="stat-user">...</strong></div>
     <div class="stat-chip">DB:<strong id="stat-db">...</strong></div>
     <div class="stat-chip">ACCOUNTS:<strong id="stat-accounts">0</strong></div>
     <div class="stat-chip">ORBS:<strong id="stat-orbs">0</strong></div>
@@ -924,10 +928,33 @@ body.auth-locked #auth-screen {
 </header>
 
 <main>
-  <!-- GLOBAL PROXY -->
+  <!-- ADMIN USER MANAGEMENT (ADMIN ONLY) -->
+  <section class="card" id="admin-users-card" style="display:none;">
+    <div class="card-title">
+      <span>Quản lý người dùng (Admin)</span>
+      <button class="btn btn-sm btn-cyan" onclick="loadAdminUsers()">↻ Làm mới</button>
+    </div>
+    <form class="row" style="margin-bottom:12px;" onsubmit="createAdminUser(event)">
+      <input id="new-user-name" style="max-width:210px;" placeholder="Username (vd: user1)" required>
+      <input id="new-user-pass" type="password" style="max-width:210px;" placeholder="Mật khẩu (>= 6 ký tự)" required>
+      <select id="new-user-role" style="width:auto; min-width:130px;">
+        <option value="user">Role: User</option>
+        <option value="admin">Role: Admin</option>
+      </select>
+      <button type="submit" class="btn btn-green">+ Tạo tài khoản</button>
+    </form>
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th>ID</th><th>Username</th><th>Vai trò</th><th>Trạng thái</th><th>Acc Discord</th><th>Hành động</th></tr></thead>
+        <tbody id="admin-users-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- USER PROXY -->
   <section class="card">
     <div class="card-title">
-      <span>Global Proxy (áp dụng toàn bộ request Discord & lưu trên Supabase)</span>
+      <span>Proxy riêng (áp dụng toàn bộ request Discord của tài khoản bạn)</span>
       <span id="proxy-badge" class="badge">Chưa gắn proxy</span>
     </div>
     <div class="row">
@@ -943,7 +970,7 @@ body.auth-locked #auth-screen {
   <!-- NONECAP -->
   <section class="card">
     <div class="card-title">
-      <span>NoneCap — Tự động giải hCaptcha khi claim &amp; đăng nhập (lưu trên Supabase)</span>
+      <span>NoneCap riêng — Tự động giải hCaptcha khi claim &amp; đăng nhập</span>
       <span id="nonecap-badge" class="badge">Chưa cấu hình</span>
     </div>
     <textarea id="nonecap-input" rows="3" placeholder="Dán 1 hoặc nhiều NoneCap API key (nc_live_...), mỗi dòng 1 key. Lưu sẽ thay thế danh sách hiện có; key được xác minh qua /v1/me trước khi lưu."></textarea>
@@ -1199,15 +1226,34 @@ function updateProxyBadge(proxy) {
   }
 }
 
-let webAuthRequired = false;
+let webAuthRequired = true;
+let currentUser = null;
 let isBootstrapping = true;
 let sseConnection = null;
+
+function applyCurrentUser(u) {
+  currentUser = u || null;
+  const chip = document.getElementById('stat-user-chip');
+  const label = document.getElementById('stat-user');
+  const adminCard = document.getElementById('admin-users-card');
+  const logoutBtn = document.getElementById('btn-logout');
+  if (currentUser) {
+    if (chip) chip.style.display = 'inline-flex';
+    if (label) label.textContent = currentUser.role === 'admin' ? `${currentUser.username} (ADMIN)` : currentUser.username;
+    if (logoutBtn) logoutBtn.style.display = 'inline-flex';
+    if (adminCard) adminCard.style.display = currentUser.role === 'admin' ? 'block' : 'none';
+  } else {
+    if (chip) chip.style.display = 'none';
+    if (logoutBtn) logoutBtn.style.display = 'none';
+    if (adminCard) adminCard.style.display = 'none';
+  }
+}
 
 function showAuthScreen(errMsg = '') {
   document.body.classList.add('auth-locked');
   const errEl = document.getElementById('web-auth-err');
   if (errEl) errEl.textContent = errMsg;
-  const input = document.getElementById('web-auth-pass');
+  const input = document.getElementById('web-auth-user');
   if (input) setTimeout(() => input.focus(), 60);
 }
 
@@ -1225,11 +1271,13 @@ function toggleWebAuthPass() {
 
 async function submitWebAuthLogin(e) {
   e.preventDefault();
-  const input = document.getElementById('web-auth-pass');
+  const userInput = document.getElementById('web-auth-user');
+  const passInput = document.getElementById('web-auth-pass');
   const errEl = document.getElementById('web-auth-err');
   const btn = document.getElementById('btn-web-auth-submit');
-  const password = input?.value || '';
-  if (!password) return;
+  const username = (userInput?.value || '').trim();
+  const password = passInput?.value || '';
+  if (!username || !password) return;
   errEl.textContent = '';
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span> Đang xác thực...';
@@ -1237,18 +1285,17 @@ async function submitWebAuthLogin(e) {
     const res = await fetch('/api/web-auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password }),
+      body: JSON.stringify({ username, password }),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.success) {
-      errEl.textContent = data.error || 'Mật khẩu không đúng';
-      input.select();
+      errEl.textContent = data.error || 'Sai tên đăng nhập hoặc mật khẩu';
+      passInput.select();
       return;
     }
-    input.value = '';
+    passInput.value = '';
+    applyCurrentUser(data.user);
     hideAuthScreen();
-    const logoutBtn = document.getElementById('btn-logout');
-    if (logoutBtn) logoutBtn.style.display = 'inline-flex';
     await bootstrapDashboard();
   } catch (err) {
     errEl.textContent = err?.message || 'Không thể kết nối server';
@@ -1266,7 +1313,112 @@ async function logoutWebAuth() {
     try { sseConnection.close(); } catch {}
     sseConnection = null;
   }
+  accounts = [];
+  accountDetails = {};
+  lastLiveSnapshot = null;
+  globalRunning = false;
+  runningAccountTokens.clear();
+  applyCurrentUser(null);
+  const proxyInput = document.getElementById('proxy-input');
+  if (proxyInput) proxyInput.value = '';
+  const logBox = document.getElementById('log-box');
+  if (logBox) logBox.innerHTML = '';
+  renderAccounts();
   showAuthScreen('');
+}
+
+async function loadAdminUsers() {
+  if (currentUser?.role !== 'admin') return;
+  try {
+    const res = await api('/api/admin/users');
+    renderAdminUsers(res.users || []);
+  } catch (err) {
+    notify(err.message, 'error', 'Admin');
+  }
+}
+
+function renderAdminUsers(users) {
+  const tbody = document.getElementById('admin-users-tbody');
+  if (!tbody) return;
+  if (!users.length) {
+    tbody.innerHTML = '<tr><td colspan="6" class="muted">Chưa có tài khoản nào.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = users.map((u) => {
+    const isSelf = currentUser && u.id === currentUser.id;
+    const roleBadge = u.role === 'admin' ? '<span class="badge badge-cyan">ADMIN</span>' : '<span class="badge">USER</span>';
+    const statusBadge = u.isActive ? '<span class="badge badge-green">● ACTIVE</span>' : '<span class="badge badge-red">✖ KHÓA</span>';
+    return `<tr>
+      <td style="font-family:'Share Tech Mono',monospace;">#${u.id}</td>
+      <td><strong>${escapeHtml(u.username)}</strong>${isSelf ? ' <span class="muted">(bạn)</span>' : ''}</td>
+      <td>${roleBadge}</td>
+      <td>${statusBadge}</td>
+      <td style="font-family:'Share Tech Mono',monospace;">${u.accountCount || 0}</td>
+      <td>
+        <div class="row" style="gap:6px;">
+          <button class="btn btn-sm btn-cyan" onclick="resetAdminUserPass(${u.id}, '${escapeHtml(u.username)}')">Đổi MK</button>
+          ${!isSelf ? `<button class="btn btn-sm ${u.isActive ? 'btn-amber' : 'btn-green'}" onclick="toggleAdminUser(${u.id}, ${!u.isActive})">${u.isActive ? 'Khóa' : 'Mở khóa'}</button>` : ''}
+          ${!isSelf ? `<button class="btn btn-sm btn-red" onclick="deleteAdminUser(${u.id}, '${escapeHtml(u.username)}')">Xóa</button>` : ''}
+        </div>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+async function createAdminUser(e) {
+  e.preventDefault();
+  const uEl = document.getElementById('new-user-name');
+  const pEl = document.getElementById('new-user-pass');
+  const rEl = document.getElementById('new-user-role');
+  try {
+    const res = await api('/api/admin/users', {
+      method: 'POST',
+      body: JSON.stringify({ username: uEl.value.trim(), password: pEl.value, role: rEl.value }),
+    });
+    uEl.value = '';
+    pEl.value = '';
+    renderAdminUsers(res.users || []);
+    notify(`Đã tạo tài khoản ${res.user?.username || ''}`, 'success', 'Admin');
+  } catch (err) {
+    notify(err.message, 'error', 'Admin');
+  }
+}
+
+async function toggleAdminUser(id, isActive) {
+  try {
+    const res = await api('/api/admin/users/toggle', { method: 'POST', body: JSON.stringify({ id, isActive }) });
+    renderAdminUsers(res.users || []);
+    notify(isActive ? 'Đã mở khóa tài khoản' : 'Đã khóa tài khoản & thu hồi toàn bộ phiên', 'info', 'Admin');
+  } catch (err) {
+    notify(err.message, 'error', 'Admin');
+  }
+}
+
+async function resetAdminUserPass(id, username) {
+  const newPass = window.prompt(`Nhập mật khẩu mới cho "${username}" (>= 6 ký tự):`);
+  if (!newPass) return;
+  try {
+    await api('/api/admin/users/reset-password', { method: 'POST', body: JSON.stringify({ id, password: newPass }) });
+    notify(`Đã đổi mật khẩu & đăng xuất các phiên cũ của ${username}`, 'success', 'Admin');
+  } catch (err) {
+    notify(err.message, 'error', 'Admin');
+  }
+}
+
+async function deleteAdminUser(id, username) {
+  const ok = await customConfirm({
+    title: 'Xóa tài khoản web',
+    message: `Xóa user "${username}" cùng toàn bộ token Discord, proxy và NoneCap key của họ?`,
+    confirmText: 'Xóa vĩnh viễn',
+  });
+  if (!ok) return;
+  try {
+    const res = await api('/api/admin/users/delete', { method: 'POST', body: JSON.stringify({ id }) });
+    renderAdminUsers(res.users || []);
+    notify(`Đã xóa user ${username}`, 'info', 'Admin');
+  } catch (err) {
+    notify(err.message, 'error', 'Admin');
+  }
 }
 
 async function api(url, opts = {}) {
@@ -1329,14 +1481,14 @@ function applyLiveSnapshot(snap, hydrateLogs = false) {
 async function init() {
   try {
     const authRes = await fetch('/api/web-auth/status');
-    const auth = await authRes.json().catch(() => ({ authRequired: false, authenticated: true }));
+    const auth = await authRes.json().catch(() => ({ authRequired: true, authenticated: false }));
     webAuthRequired = Boolean(auth.authRequired);
-    const logoutBtn = document.getElementById('btn-logout');
-    if (logoutBtn) logoutBtn.style.display = webAuthRequired ? 'inline-flex' : 'none';
     if (webAuthRequired && !auth.authenticated) {
+      applyCurrentUser(null);
       showAuthScreen('');
       return;
     }
+    applyCurrentUser(auth.user);
     hideAuthScreen();
     await bootstrapDashboard();
   } catch (err) {
@@ -1355,6 +1507,7 @@ async function bootstrapDashboard() {
   try {
     const cfg = await api('/api/config');
     isBootstrapping = false;
+    if (cfg.user) applyCurrentUser(cfg.user);
     globalRunning = Boolean(cfg.isRunning);
     if (cfg.liveState) applyLiveSnapshot(cfg.liveState, true);
     syncRunControls();
@@ -1364,6 +1517,7 @@ async function bootstrapDashboard() {
     updateNonecapBadge(cfg.nonecap || {});
     connectSSE();
     testProxyIp(true);
+    if (currentUser?.role === 'admin') loadAdminUsers();
     await reloadAllAccounts();
   } catch (err) {
     isBootstrapping = false;
