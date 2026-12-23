@@ -376,7 +376,7 @@ async function api(url, opts = {}) {
     showAuthScreen('Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại');
     throw new Error(data.error || 'Chưa đăng nhập');
   }
-  if (!res.ok && data.error) throw new Error(data.error);
+  if (!res.ok) throw new Error(data.error || `Server trả lỗi HTTP ${res.status}`);
   return data;
 }
 
