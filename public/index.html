@@ -795,9 +795,27 @@ tbody tr:last-child td { border-bottom: none; }
 }
 
 /* WEB ACCESS LOGIN SCREEN */
+body.auth-checking header,
+body.auth-checking main,
 body.auth-locked header,
 body.auth-locked main {
   display: none !important;
+}
+#auth-checking-screen {
+  position: fixed;
+  inset: 0;
+  z-index: 260;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  font-family: 'Share Tech Mono', monospace;
+  font-size: 13px;
+  color: var(--cyan);
+  background: var(--bg-0);
+}
+body.auth-checking #auth-checking-screen {
+  display: flex;
 }
 #auth-screen {
   position: fixed;
@@ -915,9 +933,12 @@ body.auth-locked #auth-screen {
 }
 </style>
 </head>
-<body>
+<body class="auth-checking">
 <div class="ambient-orb orb-1"></div>
 <div class="ambient-orb orb-2"></div>
+
+<!-- INITIAL SESSION CHECK (PREVENTS DASHBOARD FLASH) -->
+<div id="auth-checking-screen"><span class="spinner"></span> Đang kiểm tra phiên đăng nhập...</div>
 
 <!-- WEB ACCESS LOGIN PAGE -->
 <div id="auth-screen">

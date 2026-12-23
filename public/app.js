@@ -193,6 +193,7 @@ function applyCurrentUser(u) {
 }
 
 function showAuthScreen(errMsg = '') {
+  document.body.classList.remove('auth-checking');
   document.body.classList.add('auth-locked');
   const errEl = document.getElementById('web-auth-err');
   if (errEl) errEl.textContent = errMsg;
@@ -201,6 +202,7 @@ function showAuthScreen(errMsg = '') {
 }
 
 function hideAuthScreen() {
+  document.body.classList.remove('auth-checking');
   document.body.classList.remove('auth-locked');
   const errEl = document.getElementById('web-auth-err');
   if (errEl) errEl.textContent = '';
