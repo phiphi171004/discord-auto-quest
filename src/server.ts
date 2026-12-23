@@ -30,6 +30,7 @@ import crypto from 'node:crypto';
 import {
 	HieuTool,
 	TaskType,
+	isSupportedTaskType,
 	Quest,
 	ClaimRewardOutcome,
 	setProxy,
@@ -474,12 +475,18 @@ async function runFarmingForToken(token: string, mode: 'sequential' | 'parallel'
 					(q) =>
 						!q.isClaimed() &&
 						!q.isExpired() &&
-						q.detectTaskType() !== TaskType.PLAY_ACTIVITY &&
-						(q.isCompleted() || q.detectTaskType() !== null)
+						(q.isCompleted() || isSupportedTaskType(q.detectTaskType()))
 				);
 		}
 		if (targetQuestId) {
-			pending = store.all().filter((q) => q.id === targetQuestId && !q.isClaimed());
+			pending = store
+				.all()
+				.filter(
+					(q) =>
+						q.id === targetQuestId &&
+						!q.isClaimed() &&
+						(q.isCompleted() || isSupportedTaskType(q.detectTaskType()))
+				);
 		}
 
 		broadcastLog(`Found ${pending.length} pending quests for ${user.username}`, 'info');
@@ -575,6 +582,10 @@ async function runSingleQuest(token: string, questId: string) {
 		const q = store.find(questId);
 		if (!q || q.isClaimed()) {
 			broadcastLog(`⚠ Quest ${questId} không tồn tại hoặc đã claim!`, 'warn');
+			return;
+		}
+		if (!q.isCompleted() && !isSupportedTaskType(q.detectTaskType())) {
+			broadcastLog(`⚠ Bỏ qua quest ${q.name}: loại ${q.detectTaskType() || 'UNKNOWN'} không hỗ trợ auto`, 'warn');
 			return;
 		}
 		broadcastLog(`🚀 Bắt đầu chạy quest lẻ: ${q.name}...`, 'info');

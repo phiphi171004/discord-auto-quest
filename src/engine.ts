@@ -116,6 +116,16 @@ export enum TaskType {
 	PLAY_ON_PLAYSTATION = 'PLAY_ON_PLAYSTATION',
 }
 
+export const SUPPORTED_TASK_TYPES = new Set<TaskType>([
+	TaskType.WATCH_VIDEO,
+	TaskType.WATCH_VIDEO_ON_MOBILE,
+	TaskType.PLAY_ON_DESKTOP,
+]);
+
+export function isSupportedTaskType(taskType: TaskType | null | undefined): taskType is TaskType {
+	return Boolean(taskType && SUPPORTED_TASK_TYPES.has(taskType));
+}
+
 export interface QuestTaskConfig {
 	type: number;
 	join_operator: string;
@@ -1483,8 +1493,7 @@ export class QuestStore {
 	pending(): Quest[] {
 		return this.all().filter((q) => {
 			if (q.id === '1412491570820812933' || q.isCompleted() || q.isExpired()) return false;
-			const tt = q.detectTaskType();
-			return tt !== null && tt !== TaskType.PLAY_ACTIVITY;
+			return isSupportedTaskType(q.detectTaskType());
 		});
 	}
 
@@ -1534,7 +1543,7 @@ export class QuestStore {
 		onClaiming?: () => void
 	): Promise<ClaimRewardOutcome | null> {
 		const taskType = quest.detectTaskType();
-		if ((!taskType || taskType === TaskType.PLAY_ACTIVITY) && !quest.isCompleted()) return null;
+		if (!isSupportedTaskType(taskType) && !quest.isCompleted()) return null;
 		if (shouldAbort?.()) return null;
 
 		if (!quest.isCompleted()) {
