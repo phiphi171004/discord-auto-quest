@@ -1159,19 +1159,51 @@ const server = http.createServer(async (req, res) => {
 			if (req.method === 'GET' && pathname === '/api/proxy/ip') {
 				const currentProxy = getProxy();
 				if (!currentProxy) {
-					sendJson(res, 200, { success: true, direct: true, ip: null, proxy: null });
+					sendJson(res, 200, { success: true, direct: true, country: null, countryCode: null, proxy: null });
 					return;
 				}
 				try {
-					const resIp = await fetchWithProxyTransport(
-						'https://api.ipify.org?format=json',
-						{ method: 'GET', signal: AbortSignal.timeout(8000) } as any,
-						currentProxy
-					);
-					const data = (await resIp.json()) as { ip?: string };
-					sendJson(res, 200, { success: true, direct: false, ip: data?.ip || null, proxy: maskProxyUrl(currentProxy) });
+					let country: string | null = null;
+					let countryCode: string | null = null;
+					try {
+						const r1 = await fetchWithProxyTransport(
+							'https://ipwho.is/',
+							{ method: 'GET', signal: AbortSignal.timeout(8000) } as any,
+							currentProxy
+						);
+						const d1 = (await r1.json()) as { success?: boolean; country?: string; country_code?: string };
+						if (d1?.country || d1?.country_code) {
+							country = d1.country || null;
+							countryCode = d1.country_code || null;
+						}
+					} catch {}
+					if (!country && !countryCode) {
+						const r2 = await fetchWithProxyTransport(
+							'https://ipapi.co/json/',
+							{ method: 'GET', signal: AbortSignal.timeout(8000) } as any,
+							currentProxy
+						);
+						const d2 = (await r2.json()) as { country_name?: string; country_code?: string };
+						country = d2?.country_name || null;
+						countryCode = d2?.country_code || null;
+					}
+					if (!country && !countryCode) {
+						throw new Error('Không xác định được quốc gia của proxy');
+					}
+					sendJson(res, 200, {
+						success: true,
+						direct: false,
+						country,
+						countryCode,
+						proxy: maskProxyUrl(currentProxy),
+					});
 				} catch (err: any) {
-					sendJson(res, 200, { success: false, direct: false, error: err?.message || 'Proxy connection failed', proxy: maskProxyUrl(currentProxy) });
+					sendJson(res, 200, {
+						success: false,
+						direct: false,
+						error: err?.message || 'Proxy connection failed',
+						proxy: maskProxyUrl(currentProxy),
+					});
 				}
 				return;
 			}

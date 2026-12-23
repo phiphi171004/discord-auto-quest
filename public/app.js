@@ -656,12 +656,13 @@ async function testProxyIp(silent = false) {
     const res = await api('/api/proxy/ip');
     if (res.direct) {
       document.getElementById('stat-ip').textContent = 'CHƯA GẮN PROXY';
-      if (!silent) notify('Bạn chưa gắn proxy nên không kiểm tra IP trực tiếp của server', 'info', 'Chưa có Proxy');
+      if (!silent) notify('Bạn chưa gắn proxy để kiểm tra quốc gia', 'info', 'Chưa có Proxy');
       return;
     }
-    if (res.success && res.ip) {
-      document.getElementById('stat-ip').textContent = res.ip;
-      if (!silent) notify('Outbound IP qua proxy: ' + res.ip, 'success', 'Kết nối thành công');
+    if (res.success && (res.country || res.countryCode)) {
+      const label = [res.countryCode, res.country].filter(Boolean).join(' · ');
+      document.getElementById('stat-ip').textContent = label;
+      if (!silent) notify('Quốc gia proxy hiện tại: ' + label, 'success', 'Kết nối thành công');
     } else {
       document.getElementById('stat-ip').textContent = 'LỖI PROXY';
       if (!silent) notify(res.error || 'Không kết nối được qua proxy', 'error', 'Proxy lỗi');
