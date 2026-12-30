@@ -161,15 +161,19 @@ function updateProxyBadge(proxy) {
 }
 
 function switchTab(tab) {
-  const isAdminTab = tab === 'admin' && currentUser?.role === 'admin';
+  const isAdmin = currentUser?.role === 'admin';
+  const activeTab = isAdmin && (tab === 'admin' || tab === 'keys') ? tab : 'quests';
   const qEl = document.getElementById('tab-quests');
   const aEl = document.getElementById('tab-admin');
-  if (qEl) qEl.style.display = isAdminTab ? 'none' : 'block';
-  if (aEl) aEl.style.display = isAdminTab ? 'block' : 'none';
+  const kEl = document.getElementById('tab-keys');
+  if (qEl) qEl.style.display = activeTab === 'quests' ? 'block' : 'none';
+  if (aEl) aEl.style.display = activeTab === 'admin' ? 'block' : 'none';
+  if (kEl) kEl.style.display = activeTab === 'keys' ? 'block' : 'none';
   document.querySelectorAll('#admin-nav-tabs .nav-tab').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.tab === (isAdminTab ? 'admin' : 'quests'));
+    btn.classList.toggle('active', btn.dataset.tab === activeTab);
   });
-  if (isAdminTab) loadAdminUsers();
+  if (activeTab === 'admin') loadAdminUsers();
+  else if (activeTab === 'keys') loadKeyPool();
 }
 
 function applyCurrentUser(u) {
@@ -272,13 +276,211 @@ async function logoutWebAuth() {
   showAuthScreen('');
 }
 
+let adminUsersCache = [];
+let keyPoolItems = [];
+
 async function loadAdminUsers() {
   if (currentUser?.role !== 'admin') return;
   try {
     const res = await api('/api/admin/users');
-    renderAdminUsers(res.users || []);
+    adminUsersCache = res.users || [];
+    renderAdminUsers(adminUsersCache);
+    populateBulkAssignUserSelect();
   } catch (err) {
     notify(err.message, 'error', 'Admin');
+  }
+}
+
+function populateBulkAssignUserSelect() {
+  const sel = document.getElementById('kp-bulk-user');
+  if (!sel) return;
+  const activeUsers = adminUsersCache.filter((u) => u.isActive);
+  if (!activeUsers.length) {
+    sel.innerHTML = '<option value="">Chưa có user active</option>';
+    return;
+  }
+  const prev = sel.value;
+  sel.innerHTML = activeUsers
+    .map((u) => `<option value="${u.id}">Cấp cho: ${escapeHtml(u.username)} (#${u.id})</option>`)
+    .join('');
+  if (prev && activeUsers.some((u) => String(u.id) === prev)) sel.value = prev;
+}
+
+async function loadKeyPool() {
+  if (currentUser?.role !== 'admin') return;
+  try {
+    if (!adminUsersCache.length) await loadAdminUsers();
+    const res = await api('/api/admin/key-pool');
+    keyPoolItems = res.keys || [];
+    renderKeyPool(res.summary, keyPoolItems);
+  } catch (err) {
+    notify(err.message, 'error', 'Kho Key');
+  }
+}
+
+function renderKeyPool(summary, keys) {
+  const s = summary || { total: keys.length, freeActive: 0, assigned: 0, dead: 0 };
+  const setTxt = (id, v) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = String(v ?? 0);
+  };
+  setTxt('kp-total', s.total);
+  setTxt('kp-free', s.freeActive);
+  setTxt('kp-assigned', s.assigned);
+  setTxt('kp-dead', s.dead);
+
+  const tbody = document.getElementById('key-pool-tbody');
+  if (!tbody) return;
+  if (!keys.length) {
+    tbody.innerHTML = '<tr><td colspan="7" class="muted">Kho key đang trống. Chạy auto-register hoặc dán key vào ô trên.</td></tr>';
+    return;
+  }
+  const activeUsers = adminUsersCache.filter((u) => u.isActive);
+  tbody.innerHTML = keys
+    .map((k) => {
+      const statusBadge =
+        k.status === 'active'
+          ? '<span class="badge badge-green">● ACTIVE</span>'
+          : k.status === 'exhausted'
+          ? '<span class="badge badge-amber">⚠ HẾT QUOTA</span>'
+          : '<span class="badge badge-red">✖ LỖI</span>';
+      const creditsText =
+        k.creditsBalance !== null && k.creditsBalance !== undefined ? Number(k.creditsBalance).toLocaleString() : '—';
+      const assignedHtml = k.assignedUserId
+        ? `<span class="badge badge-cyan">${escapeHtml(k.assignedUsername || `User #${k.assignedUserId}`)}</span>`
+        : '<span class="muted">Trong kho</span>';
+      const userOpts = activeUsers
+        .map(
+          (u) =>
+            `<option value="${u.id}" ${u.id === k.assignedUserId ? 'selected' : ''}>${escapeHtml(u.username)}</option>`
+        )
+        .join('');
+      const assignControl =
+        k.status === 'active' && activeUsers.length
+          ? `<select class="kp-assign-select" data-key-id="${k.id}" style="width:auto; min-width:110px; padding:4px 8px; font-size:12px;">
+               <option value="">-- Chọn user --</option>
+               ${userOpts}
+             </select>
+             <button class="btn btn-sm btn-green" data-action="assign-key-pool" data-key-id="${k.id}">Cấp</button>`
+          : '';
+      const revokeBtn = k.assignedUserId
+        ? `<button class="btn btn-sm btn-amber" data-action="revoke-key-pool" data-key-id="${k.id}">Thu hồi</button>`
+        : '';
+      return `<tr>
+        <td style="font-family:'Share Tech Mono',monospace;">#${k.id}</td>
+        <td><code>${escapeHtml(k.maskedKey)}</code></td>
+        <td style="font-size:12px;">${escapeHtml(k.email || '—')}</td>
+        <td>${statusBadge}</td>
+        <td style="font-family:'Share Tech Mono',monospace;">${creditsText}</td>
+        <td>${assignedHtml}</td>
+        <td>
+          <div class="row" style="gap:6px; flex-wrap:nowrap;">
+            ${assignControl}
+            ${revokeBtn}
+            <button class="btn btn-sm btn-red" data-action="delete-key-pool" data-key-id="${k.id}">Xóa</button>
+          </div>
+        </td>
+      </tr>`;
+    })
+    .join('');
+}
+
+async function importKeyPool() {
+  const input = document.getElementById('kp-import-input');
+  const raw = (input?.value || '').trim();
+  if (!raw) return notify('Dán ít nhất 1 NoneCap key vào ô nhập', 'warn');
+  try {
+    notify('Đang xác minh & nhập key vào kho...', 'info');
+    const res = await api('/api/admin/key-pool/import', { method: 'POST', body: JSON.stringify({ keys: raw }) });
+    input.value = '';
+    keyPoolItems = res.keys || [];
+    renderKeyPool(res.summary, keyPoolItems);
+    notify(`Đã nhập ${res.importedCount || 0} key vào kho`, 'success', 'Kho Key');
+  } catch (err) {
+    notify(err.message, 'error', 'Kho Key');
+  }
+}
+
+async function checkAllKeyPool() {
+  try {
+    notify('Đang kiểm tra số dư toàn bộ kho key...', 'info');
+    const res = await api('/api/admin/key-pool/check-all', { method: 'POST', body: JSON.stringify({}) });
+    keyPoolItems = res.keys || [];
+    renderKeyPool(res.summary, keyPoolItems);
+    notify('Đã cập nhật trạng thái toàn bộ kho key', 'success', 'Kho Key');
+  } catch (err) {
+    notify(err.message, 'error', 'Kho Key');
+  }
+}
+
+async function assignBulkKeyPool(e) {
+  e.preventDefault();
+  const userId = Number(document.getElementById('kp-bulk-user')?.value);
+  const count = Number(document.getElementById('kp-bulk-count')?.value);
+  if (!userId || !count) return notify('Chọn user và nhập số lượng key', 'warn');
+  try {
+    const res = await api('/api/admin/key-pool/assign-bulk', {
+      method: 'POST',
+      body: JSON.stringify({ userId, count }),
+    });
+    keyPoolItems = res.keys || [];
+    renderKeyPool(res.summary, keyPoolItems);
+    notify(`Đã cấp ${res.assignedCount} key từ kho`, 'success', 'Kho Key');
+  } catch (err) {
+    notify(err.message, 'error', 'Kho Key');
+  }
+}
+
+async function assignSingleKeyPool(keyId) {
+  const sel = document.querySelector(`.kp-assign-select[data-key-id="${keyId}"]`);
+  const userId = Number(sel?.value);
+  if (!userId) return notify('Chọn user muốn cấp key', 'warn');
+  try {
+    const res = await api('/api/admin/key-pool/assign', { method: 'POST', body: JSON.stringify({ keyId, userId }) });
+    keyPoolItems = res.keys || [];
+    renderKeyPool(res.summary, keyPoolItems);
+    notify('Đã cấp key cho user', 'success', 'Kho Key');
+  } catch (err) {
+    notify(err.message, 'error', 'Kho Key');
+  }
+}
+
+async function revokeKeyPool(keyId) {
+  try {
+    const res = await api('/api/admin/key-pool/revoke', { method: 'POST', body: JSON.stringify({ keyId }) });
+    keyPoolItems = res.keys || [];
+    renderKeyPool(res.summary, keyPoolItems);
+    notify('Đã thu hồi key về kho', 'info', 'Kho Key');
+  } catch (err) {
+    notify(err.message, 'error', 'Kho Key');
+  }
+}
+
+async function deleteKeyPool(keyId) {
+  try {
+    const res = await api('/api/admin/key-pool/delete', { method: 'POST', body: JSON.stringify({ keyId }) });
+    keyPoolItems = res.keys || [];
+    renderKeyPool(res.summary, keyPoolItems);
+    notify('Đã xóa key khỏi kho', 'info', 'Kho Key');
+  } catch (err) {
+    notify(err.message, 'error', 'Kho Key');
+  }
+}
+
+async function purgeDeadKeyPool() {
+  const ok = await customConfirm({
+    title: 'Dọn kho key',
+    message: 'Xóa toàn bộ key hết quota / lỗi khỏi kho (và rút khỏi danh sách user đang giữ)?',
+    confirmText: 'Xóa key chết',
+  });
+  if (!ok) return;
+  try {
+    const res = await api('/api/admin/key-pool/purge-dead', { method: 'POST', body: JSON.stringify({}) });
+    keyPoolItems = res.keys || [];
+    renderKeyPool(res.summary, keyPoolItems);
+    notify(`Đã dọn ${res.purgedCount || 0} key hết quota/lỗi`, 'info', 'Kho Key');
+  } catch (err) {
+    notify(err.message, 'error', 'Kho Key');
   }
 }
 
@@ -1189,6 +1391,13 @@ document.addEventListener('click', (e) => {
     case 'toggle-web-auth-pass': toggleWebAuthPass(); break;
     case 'logout': logoutWebAuth(); break;
     case 'load-admin-users': loadAdminUsers(); break;
+    case 'load-key-pool': loadKeyPool(); break;
+    case 'check-all-key-pool': checkAllKeyPool(); break;
+    case 'purge-dead-key-pool': purgeDeadKeyPool(); break;
+    case 'import-key-pool': importKeyPool(); break;
+    case 'assign-key-pool': assignSingleKeyPool(Number(el.dataset.keyId)); break;
+    case 'revoke-key-pool': revokeKeyPool(Number(el.dataset.keyId)); break;
+    case 'delete-key-pool': deleteKeyPool(Number(el.dataset.keyId)); break;
     case 'admin-reset-pass': resetAdminUserPass(Number(el.dataset.userId), el.dataset.username || ''); break;
     case 'admin-toggle-user': toggleAdminUser(Number(el.dataset.userId), el.dataset.nextActive === '1'); break;
     case 'admin-delete-user': deleteAdminUser(Number(el.dataset.userId), el.dataset.username || ''); break;
@@ -1226,6 +1435,7 @@ document.addEventListener('submit', (e) => {
   const form = e.target;
   if (form.id === 'form-web-auth') submitWebAuthLogin(e);
   else if (form.id === 'form-admin-create-user') createAdminUser(e);
+  else if (form.id === 'form-key-pool-assign-bulk') assignBulkKeyPool(e);
 });
 
 document.addEventListener('change', (e) => {

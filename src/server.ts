@@ -4,6 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import net from 'node:net';
+import crypto from 'node:crypto';
 
 // Tự động nạp file .env khi chạy local (không ghi đè env thật do Render cấp)
 (function loadDotEnv() {
@@ -72,6 +73,16 @@ import {
 	deleteAccountById,
 	toPublicAccount,
 	upsertAccount,
+	listKeyPool,
+	getKeyPoolItem,
+	upsertKeyPoolItem,
+	assignKeyPoolItem,
+	assignKeyPoolBulk,
+	revokeKeyPoolItem,
+	deleteKeyPoolItem,
+	purgeDeadKeyPool,
+	unassignKeyIfOwned,
+	KeyPoolEntry,
 	getSetting,
 	setSetting,
 	closeDb,
@@ -397,6 +408,123 @@ function nonecapPublicState(rt: UserRuntime) {
 async function persistUserNonecapKeys(rt: UserRuntime, entries: NonecapKeyEntry[]): Promise<void> {
 	runWithEngineContext(rt.engineCtx, () => setNonecapKeyPool(entries));
 	await setSetting(userNonecapSettingKey(rt.userId), JSON.stringify(rt.engineCtx.nonecapKeys));
+}
+
+function publicKeyPoolItem(k: KeyPoolEntry) {
+	return {
+		id: k.id,
+		maskedKey: maskNonecapKey(k.apiKey),
+		email: k.email,
+		status: k.status,
+		creditsBalance: k.creditsBalance,
+		planName: k.planName,
+		dailySolves: k.dailySolves,
+		remainingToday: k.remainingToday,
+		lastError: k.lastError,
+		assignedUserId: k.assignedUserId,
+		assignedUsername: k.assignedUsername,
+		assignedAt: k.assignedAt,
+		createdAt: k.createdAt,
+	};
+}
+
+function buildPoolSummary(items: KeyPoolEntry[]) {
+	let freeActive = 0;
+	let assigned = 0;
+	let dead = 0;
+	for (const k of items) {
+		if (k.status !== 'active') dead++;
+		else if (k.assignedUserId !== null) assigned++;
+		else freeActive++;
+	}
+	return { total: items.length, freeActive, assigned, dead };
+}
+
+async function syncPoolKeysToUser(userId: number, poolItems: KeyPoolEntry[]): Promise<void> {
+	if (!poolItems.length) return;
+	const rt = await ensureUserRuntime(userId);
+	const current = [...rt.engineCtx.nonecapKeys];
+	const existingKeys = new Set(current.map((e) => e.key));
+	for (const k of poolItems) {
+		if (existingKeys.has(k.apiKey)) continue;
+		current.push({
+			key: k.apiKey,
+			status: k.status,
+			usedCount: 0,
+			creditsBalance: k.creditsBalance,
+			planName: k.planName,
+			dailySolves: k.dailySolves,
+			remainingToday: k.remainingToday,
+			email: k.email,
+			lastError: k.lastError,
+			updatedAt: new Date().toISOString(),
+		});
+		existingKeys.add(k.apiKey);
+	}
+	await persistUserNonecapKeys(rt, current);
+	sendSSE(rt, 'nonecap-update', nonecapPublicState(rt));
+	broadcastLog(rt, `[NoneCap] Admin vừa cấp thêm ${poolItems.length} key vào tài khoản của bạn`, 'info');
+}
+
+async function removePoolKeyFromUser(userId: number, apiKey: string): Promise<void> {
+	const rt = await ensureUserRuntime(userId);
+	const next = rt.engineCtx.nonecapKeys.filter((e) => e.key !== apiKey);
+	if (next.length === rt.engineCtx.nonecapKeys.length) return;
+	await persistUserNonecapKeys(rt, next);
+	sendSSE(rt, 'nonecap-update', nonecapPublicState(rt));
+	broadcastLog(rt, `[NoneCap] Admin đã thu hồi key ${maskNonecapKey(apiKey)}`, 'warn');
+}
+
+function isValidIngestRequest(req: http.IncomingMessage): boolean {
+	const expected = (process.env.KEY_INGEST_SECRET || '').trim();
+	if (!expected) return false;
+	const provided = String(req.headers['x-ingest-key'] || '').trim();
+	if (!provided) return false;
+	const a = Buffer.from(provided);
+	const b = Buffer.from(expected);
+	return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+async function handleKeyPoolImport(body: any) {
+	const rawItems: Array<{ apiKey: string; email?: string | null }> = [];
+	if (Array.isArray(body?.keys)) {
+		for (const item of body.keys) {
+			if (typeof item === 'string') {
+				const k = item.trim();
+				if (k) rawItems.push({ apiKey: k });
+			} else if (item && typeof item === 'object') {
+				const k = String(item.apiKey || item.key || '').trim();
+				if (k) rawItems.push({ apiKey: k, email: item.email ? String(item.email).trim() : null });
+			}
+		}
+	} else if (typeof body?.keys === 'string') {
+		for (const line of body.keys.split(/[\n\r,;\s]+/)) {
+			const k = line.trim();
+			if (k) rawItems.push({ apiKey: k });
+		}
+	} else if (body?.apiKey) {
+		const k = String(body.apiKey).trim();
+		if (k) rawItems.push({ apiKey: k, email: body.email ? String(body.email).trim() : null });
+	}
+	if (rawItems.length === 0) throw new HttpError(400, 'Không có key nào để nhập vào kho');
+	if (rawItems.length > 50) throw new HttpError(400, 'Tối đa 50 key mỗi lần nhập');
+
+	const imported: ReturnType<typeof publicKeyPoolItem>[] = [];
+	for (const item of rawItems) {
+		const check = await checkNonecapKey(item.apiKey);
+		const saved = await upsertKeyPoolItem({
+			apiKey: item.apiKey,
+			email: item.email ?? check.email ?? null,
+			status: check.status,
+			creditsBalance: check.creditsBalance,
+			planName: check.planName,
+			dailySolves: check.dailySolves,
+			remainingToday: check.remainingToday,
+			lastError: check.ok ? null : check.error ?? null,
+		});
+		imported.push(publicKeyPoolItem(saved));
+	}
+	return imported;
 }
 
 function readJsonBody(req: http.IncomingMessage): Promise<any> {
@@ -1051,6 +1179,17 @@ const server = http.createServer(async (req, res) => {
 		return;
 	}
 
+	if (req.method === 'POST' && pathname === '/api/admin/key-pool/import' && isValidIngestRequest(req)) {
+		try {
+			const body = await readJsonBody(req);
+			const imported = await handleKeyPoolImport(body);
+			sendJson(res, 200, { success: true, importedCount: imported.length, imported });
+		} catch (err: any) {
+			sendJson(res, err instanceof HttpError ? err.status : 400, { success: false, error: err?.message || 'Import failed' });
+		}
+		return;
+	}
+
 	const reqUser = await resolveRequestUser(req).catch(() => null);
 	if (!reqUser) {
 		sendJson(res, 401, { success: false, error: 'Chưa đăng nhập', authRequired: true });
@@ -1132,6 +1271,145 @@ const server = http.createServer(async (req, res) => {
 					await deleteUser(targetId);
 					const users = await listUsers();
 					sendJson(res, 200, { success: true, users });
+					return;
+				}
+
+				// --- ADMIN KEY POOL ROUTES ---
+				if (req.method === 'GET' && pathname === '/api/admin/key-pool') {
+					const items = await listKeyPool();
+					sendJson(res, 200, {
+						success: true,
+						summary: buildPoolSummary(items),
+						keys: items.map(publicKeyPoolItem),
+					});
+					return;
+				}
+				if (req.method === 'POST' && pathname === '/api/admin/key-pool/import') {
+					const body = await readJsonBody(req);
+					const imported = await handleKeyPoolImport(body);
+					const items = await listKeyPool();
+					sendJson(res, 200, {
+						success: true,
+						importedCount: imported.length,
+						summary: buildPoolSummary(items),
+						keys: items.map(publicKeyPoolItem),
+					});
+					return;
+				}
+				if (req.method === 'POST' && pathname === '/api/admin/key-pool/check-all') {
+					const items = await listKeyPool();
+					for (const item of items) {
+						const check = await checkNonecapKey(item.apiKey);
+						await upsertKeyPoolItem({
+							apiKey: item.apiKey,
+							email: check.email ?? item.email,
+							status: check.status,
+							creditsBalance: check.creditsBalance ?? item.creditsBalance,
+							planName: check.planName ?? item.planName,
+							dailySolves: check.dailySolves ?? item.dailySolves,
+							remainingToday: check.remainingToday ?? item.remainingToday,
+							lastError: check.ok ? null : check.error ?? null,
+						});
+					}
+					const updated = await listKeyPool();
+					sendJson(res, 200, {
+						success: true,
+						summary: buildPoolSummary(updated),
+						keys: updated.map(publicKeyPoolItem),
+					});
+					return;
+				}
+				if (req.method === 'POST' && pathname === '/api/admin/key-pool/assign') {
+					const { keyId, userId } = await readJsonBody(req);
+					const kId = Number(keyId);
+					const uId = Number(userId);
+					if (!Number.isInteger(kId) || !Number.isInteger(uId) || uId <= 0) {
+						throw new HttpError(400, 'keyId hoặc userId không hợp lệ');
+					}
+					const prev = await getKeyPoolItem(kId);
+					if (!prev) throw new HttpError(404, 'Không tìm thấy key trong kho');
+					const assigned = await assignKeyPoolItem(kId, uId);
+					if (assigned) {
+						if (prev.assignedUserId && prev.assignedUserId !== uId) {
+							await removePoolKeyFromUser(prev.assignedUserId, prev.apiKey);
+						}
+						await syncPoolKeysToUser(uId, [assigned]);
+					}
+					const items = await listKeyPool();
+					sendJson(res, 200, {
+						success: true,
+						summary: buildPoolSummary(items),
+						keys: items.map(publicKeyPoolItem),
+					});
+					return;
+				}
+				if (req.method === 'POST' && pathname === '/api/admin/key-pool/assign-bulk') {
+					const { userId, count } = await readJsonBody(req);
+					const uId = Number(userId);
+					const cnt = Number(count);
+					if (!Number.isInteger(uId) || uId <= 0 || !Number.isInteger(cnt) || cnt <= 0) {
+						throw new HttpError(400, 'userId hoặc số lượng không hợp lệ');
+					}
+					const picked = await assignKeyPoolBulk(uId, cnt);
+					if (picked.length === 0) {
+						throw new HttpError(400, 'Không còn key active nào chưa cấp trong kho');
+					}
+					await syncPoolKeysToUser(uId, picked);
+					const items = await listKeyPool();
+					sendJson(res, 200, {
+						success: true,
+						assignedCount: picked.length,
+						summary: buildPoolSummary(items),
+						keys: items.map(publicKeyPoolItem),
+					});
+					return;
+				}
+				if (req.method === 'POST' && pathname === '/api/admin/key-pool/revoke') {
+					const { keyId } = await readJsonBody(req);
+					const kId = Number(keyId);
+					if (!Number.isInteger(kId)) throw new HttpError(400, 'keyId không hợp lệ');
+					const prev = await revokeKeyPoolItem(kId);
+					if (prev?.assignedUserId) {
+						await removePoolKeyFromUser(prev.assignedUserId, prev.apiKey);
+					}
+					const items = await listKeyPool();
+					sendJson(res, 200, {
+						success: true,
+						summary: buildPoolSummary(items),
+						keys: items.map(publicKeyPoolItem),
+					});
+					return;
+				}
+				if (req.method === 'POST' && pathname === '/api/admin/key-pool/delete') {
+					const { keyId } = await readJsonBody(req);
+					const kId = Number(keyId);
+					if (!Number.isInteger(kId)) throw new HttpError(400, 'keyId không hợp lệ');
+					const prev = await deleteKeyPoolItem(kId);
+					if (prev?.assignedUserId) {
+						await removePoolKeyFromUser(prev.assignedUserId, prev.apiKey);
+					}
+					const items = await listKeyPool();
+					sendJson(res, 200, {
+						success: true,
+						summary: buildPoolSummary(items),
+						keys: items.map(publicKeyPoolItem),
+					});
+					return;
+				}
+				if (req.method === 'POST' && pathname === '/api/admin/key-pool/purge-dead') {
+					const deleted = await purgeDeadKeyPool();
+					for (const d of deleted) {
+						if (d.assignedUserId) {
+							await removePoolKeyFromUser(d.assignedUserId, d.apiKey);
+						}
+					}
+					const items = await listKeyPool();
+					sendJson(res, 200, {
+						success: true,
+						purgedCount: deleted.length,
+						summary: buildPoolSummary(items),
+						keys: items.map(publicKeyPoolItem),
+					});
 					return;
 				}
 			}
@@ -1316,6 +1594,7 @@ const server = http.createServer(async (req, res) => {
 				}
 				const [removed] = entries.splice(idx, 1);
 				await persistUserNonecapKeys(rt, entries);
+				if (removed?.key) await unassignKeyIfOwned(reqUser.id, removed.key);
 				const state = nonecapPublicState(rt);
 				sendSSE(rt, 'nonecap-update', state);
 				broadcastLog(rt, `[NoneCap] Đã xóa key ${maskNonecapKey(removed?.key || '')}`, 'info');

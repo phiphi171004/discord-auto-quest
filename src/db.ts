@@ -25,6 +25,22 @@ export interface WebUser {
 	createdAt: string;
 }
 
+export interface KeyPoolEntry {
+	id: number;
+	apiKey: string;
+	email: string | null;
+	status: 'active' | 'exhausted' | 'invalid';
+	creditsBalance: number | null;
+	planName: string | null;
+	dailySolves: number | null;
+	remainingToday: number | null;
+	lastError: string | null;
+	assignedUserId: number | null;
+	assignedUsername: string | null;
+	assignedAt: string | null;
+	createdAt: string;
+}
+
 export interface WebUserWithHash extends WebUser {
 	passwordHash: string;
 }
@@ -145,12 +161,31 @@ export async function initDb(): Promise<void> {
 		);
 	`);
 
+	await p.query(`
+		CREATE TABLE IF NOT EXISTS nonecap_key_pool (
+			id SERIAL PRIMARY KEY,
+			api_key TEXT UNIQUE NOT NULL,
+			email TEXT,
+			status TEXT NOT NULL DEFAULT 'active',
+			credits_balance INTEGER,
+			plan_name TEXT,
+			daily_solves INTEGER,
+			remaining_today INTEGER,
+			last_error TEXT,
+			assigned_user_id INTEGER REFERENCES web_users(id) ON DELETE SET NULL,
+			assigned_at TIMESTAMPTZ,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		);
+	`);
+	await p.query('CREATE INDEX IF NOT EXISTS idx_nonecap_key_pool_assigned ON nonecap_key_pool(assigned_user_id);');
+
 	// Bật RLS trên toàn bộ bảng trong schema public để chặn PostgREST anon key đọc trực tiếp.
 	// Kết nối pg của server (role postgres/service) vẫn hoạt động bình thường.
 	await p.query('ALTER TABLE web_users ENABLE ROW LEVEL SECURITY;');
 	await p.query('ALTER TABLE web_sessions ENABLE ROW LEVEL SECURITY;');
 	await p.query('ALTER TABLE accounts ENABLE ROW LEVEL SECURITY;');
 	await p.query('ALTER TABLE app_settings ENABLE ROW LEVEL SECURITY;');
+	await p.query('ALTER TABLE nonecap_key_pool ENABLE ROW LEVEL SECURITY;');
 
 	// Seed admin mặc định khi chưa có user nào trong DB
 	const countRes = await p.query<{ cnt: string }>('SELECT COUNT(*)::text AS cnt FROM web_users');
@@ -438,6 +473,146 @@ export async function setSetting(key: string, value: string | null): Promise<voi
 		 VALUES ($1, $2, NOW())
 		 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
 		[key, value]
+	);
+}
+
+function mapKeyPoolRow(r: any): KeyPoolEntry {
+	return {
+		id: Number(r.id),
+		apiKey: r.api_key,
+		email: r.email ?? null,
+		status: r.status === 'exhausted' || r.status === 'invalid' ? r.status : 'active',
+		creditsBalance: r.credits_balance !== null && r.credits_balance !== undefined ? Number(r.credits_balance) : null,
+		planName: r.plan_name ?? null,
+		dailySolves: r.daily_solves !== null && r.daily_solves !== undefined ? Number(r.daily_solves) : null,
+		remainingToday: r.remaining_today !== null && r.remaining_today !== undefined ? Number(r.remaining_today) : null,
+		lastError: r.last_error ?? null,
+		assignedUserId: r.assigned_user_id !== null && r.assigned_user_id !== undefined ? Number(r.assigned_user_id) : null,
+		assignedUsername: r.assigned_username ?? null,
+		assignedAt: r.assigned_at instanceof Date ? r.assigned_at.toISOString() : r.assigned_at ? String(r.assigned_at) : null,
+		createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
+	};
+}
+
+export async function listKeyPool(): Promise<KeyPoolEntry[]> {
+	if (!isDbConfigured()) return [];
+	const res = await getPool().query(`
+		SELECT k.*, u.username AS assigned_username
+		FROM nonecap_key_pool k
+		LEFT JOIN web_users u ON u.id = k.assigned_user_id
+		ORDER BY k.id DESC
+	`);
+	return res.rows.map(mapKeyPoolRow);
+}
+
+export async function getKeyPoolItem(id: number): Promise<KeyPoolEntry | null> {
+	if (!isDbConfigured() || !Number.isInteger(id) || id <= 0) return null;
+	const res = await getPool().query(
+		`SELECT k.*, u.username AS assigned_username
+		 FROM nonecap_key_pool k
+		 LEFT JOIN web_users u ON u.id = k.assigned_user_id
+		 WHERE k.id = $1 LIMIT 1`,
+		[id]
+	);
+	return res.rows[0] ? mapKeyPoolRow(res.rows[0]) : null;
+}
+
+export async function upsertKeyPoolItem(input: {
+	apiKey: string;
+	email?: string | null;
+	status?: 'active' | 'exhausted' | 'invalid';
+	creditsBalance?: number | null;
+	planName?: string | null;
+	dailySolves?: number | null;
+	remainingToday?: number | null;
+	lastError?: string | null;
+}): Promise<KeyPoolEntry> {
+	const res = await getPool().query(
+		`INSERT INTO nonecap_key_pool (api_key, email, status, credits_balance, plan_name, daily_solves, remaining_today, last_error)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		 ON CONFLICT (api_key) DO UPDATE SET
+			email = COALESCE(EXCLUDED.email, nonecap_key_pool.email),
+			status = EXCLUDED.status,
+			credits_balance = COALESCE(EXCLUDED.credits_balance, nonecap_key_pool.credits_balance),
+			plan_name = COALESCE(EXCLUDED.plan_name, nonecap_key_pool.plan_name),
+			daily_solves = COALESCE(EXCLUDED.daily_solves, nonecap_key_pool.daily_solves),
+			remaining_today = COALESCE(EXCLUDED.remaining_today, nonecap_key_pool.remaining_today),
+			last_error = EXCLUDED.last_error
+		 RETURNING *`,
+		[
+			input.apiKey.trim(),
+			input.email ?? null,
+			input.status ?? 'active',
+			input.creditsBalance ?? null,
+			input.planName ?? null,
+			input.dailySolves ?? null,
+			input.remainingToday ?? null,
+			input.lastError ?? null,
+		]
+	);
+	return mapKeyPoolRow(res.rows[0]);
+}
+
+export async function assignKeyPoolItem(keyId: number, userId: number): Promise<KeyPoolEntry | null> {
+	const res = await getPool().query(
+		`UPDATE nonecap_key_pool
+		 SET assigned_user_id = $2, assigned_at = NOW()
+		 WHERE id = $1
+		 RETURNING *`,
+		[keyId, userId]
+	);
+	return res.rows[0] ? mapKeyPoolRow(res.rows[0]) : null;
+}
+
+export async function assignKeyPoolBulk(userId: number, count: number): Promise<KeyPoolEntry[]> {
+	const safeCount = Math.max(1, Math.min(100, Math.floor(count)));
+	const res = await getPool().query(
+		`WITH picked AS (
+			SELECT id FROM nonecap_key_pool
+			WHERE assigned_user_id IS NULL AND status = 'active'
+			ORDER BY id ASC
+			LIMIT $2
+			FOR UPDATE SKIP LOCKED
+		)
+		UPDATE nonecap_key_pool k
+		SET assigned_user_id = $1, assigned_at = NOW()
+		FROM picked
+		WHERE k.id = picked.id
+		RETURNING k.*`,
+		[userId, safeCount]
+	);
+	return res.rows.map(mapKeyPoolRow);
+}
+
+export async function revokeKeyPoolItem(keyId: number): Promise<KeyPoolEntry | null> {
+	const prev = await getKeyPoolItem(keyId);
+	if (!prev) return null;
+	await getPool().query(
+		`UPDATE nonecap_key_pool SET assigned_user_id = NULL, assigned_at = NULL WHERE id = $1`,
+		[keyId]
+	);
+	return prev;
+}
+
+export async function deleteKeyPoolItem(keyId: number): Promise<KeyPoolEntry | null> {
+	const prev = await getKeyPoolItem(keyId);
+	if (!prev) return null;
+	await getPool().query('DELETE FROM nonecap_key_pool WHERE id = $1', [keyId]);
+	return prev;
+}
+
+export async function purgeDeadKeyPool(): Promise<KeyPoolEntry[]> {
+	const res = await getPool().query(
+		`DELETE FROM nonecap_key_pool WHERE status <> 'active' RETURNING *`
+	);
+	return res.rows.map(mapKeyPoolRow);
+}
+
+export async function unassignKeyIfOwned(userId: number, apiKey: string): Promise<void> {
+	if (!isDbConfigured() || !apiKey) return;
+	await getPool().query(
+		`UPDATE nonecap_key_pool SET assigned_user_id = NULL, assigned_at = NULL WHERE api_key = $1 AND assigned_user_id = $2`,
+		[apiKey.trim(), userId]
 	);
 }
 
