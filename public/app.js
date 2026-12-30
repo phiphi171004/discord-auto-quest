@@ -294,16 +294,16 @@ async function loadAdminUsers() {
 function populateBulkAssignUserSelect() {
   const sel = document.getElementById('kp-bulk-user');
   if (!sel) return;
-  const activeUsers = adminUsersCache.filter((u) => u.isActive);
-  if (!activeUsers.length) {
-    sel.innerHTML = '<option value="">Chưa có user active</option>';
+  const targetUsers = adminUsersCache.filter((u) => u.isActive && u.role !== 'admin');
+  if (!targetUsers.length) {
+    sel.innerHTML = '<option value="">Chưa có user thường nào</option>';
     return;
   }
   const prev = sel.value;
-  sel.innerHTML = activeUsers
+  sel.innerHTML = targetUsers
     .map((u) => `<option value="${u.id}">Cấp cho: ${escapeHtml(u.username)} (#${u.id})</option>`)
     .join('');
-  if (prev && activeUsers.some((u) => String(u.id) === prev)) sel.value = prev;
+  if (prev && targetUsers.some((u) => String(u.id) === prev)) sel.value = prev;
 }
 
 async function loadKeyPool() {
@@ -335,7 +335,7 @@ function renderKeyPool(summary, keys) {
     tbody.innerHTML = '<tr><td colspan="7" class="muted">Kho key đang trống. Chạy auto-register hoặc dán key vào ô trên.</td></tr>';
     return;
   }
-  const activeUsers = adminUsersCache.filter((u) => u.isActive);
+  const targetUsers = adminUsersCache.filter((u) => u.isActive && u.role !== 'admin');
   tbody.innerHTML = keys
     .map((k) => {
       const statusBadge =
@@ -349,14 +349,14 @@ function renderKeyPool(summary, keys) {
       const assignedHtml = k.assignedUserId
         ? `<span class="badge badge-cyan">${escapeHtml(k.assignedUsername || `User #${k.assignedUserId}`)}</span>`
         : '<span class="muted">Trong kho</span>';
-      const userOpts = activeUsers
+      const userOpts = targetUsers
         .map(
           (u) =>
             `<option value="${u.id}" ${u.id === k.assignedUserId ? 'selected' : ''}>${escapeHtml(u.username)}</option>`
         )
         .join('');
       const assignControl =
-        k.status === 'active' && activeUsers.length
+        k.status === 'active' && targetUsers.length
           ? `<select class="kp-assign-select" data-key-id="${k.id}" style="width:auto; min-width:110px; padding:4px 8px; font-size:12px;">
                <option value="">-- Chọn user --</option>
                ${userOpts}
